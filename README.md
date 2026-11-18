@@ -34,7 +34,7 @@ git clone https://github.com/VOfficial404/Linux-tools.git && cd Linux-tools && s
 
 ## 功能
 
-- **系统维护**：系统清理、Swap 管理、XanMod 内核 + 网络优化、SSH 漏洞检查、SSH 禁止密码登录、修改主机名、内核漏洞 CVE-2026-98432 检测与修复
+- **系统维护**：系统清理、Swap 管理、XanMod 内核 + 网络优化、SSH 漏洞检查、SSH 禁止密码登录、修改主机名、内核漏洞 CVE-2026-98432 检测与修复、内核漏洞 CVE-2026-99288（NoisyTCP）检测与修复
 - **软件与界面**：sing-box 节点、q（DNS 查询工具）、Go 语言、Docker + Compose、SSH 登录面板（motd）
 - **第三方脚本**（每次从上游下载原样运行）：TcpQuality、NodeQuality、流媒体解锁检测、DD 重装（InstallNET / reinstall）
 

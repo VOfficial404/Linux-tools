@@ -29,34 +29,36 @@
  脚本  在线下载 raw.githubusercontent.com/VOfficial404/Linux-tools/main
 ──────────────────────────────────────────────────────────────────────────────
  系统维护 ────────────────────────────────────────────────────────────────────
-     1  系统清理                     旧内核、日志、缓存、Docker，逐项勾选
+     1  系统清理                     旧内核、日志、缓存、Docker
      2  Swap 管理                  ● 1.0G · swappiness 10
  ▸   3  XanMod 内核 + 网络优化     ● 正在使用 XanMod
-     4  SSH 漏洞检查                 CVE-2024-6387 regreSSHion，只检查
+     4  SSH 漏洞检查                 CVE-2024-6387 regreSSHion
      5  SSH 禁止密码登录           ▲ 允许密码登录
      6  修改主机名                   当前 vps-tokyo-01
-     7  内核漏洞 CVE-2026-98432      严重 9.8 · 检测 / 升级修复 / 临时缓解
+     7  内核漏洞 CVE-2026-98432      9.8 分 · 检测 / 修复 / 缓解
+     8  内核漏洞 CVE-2026-99288      NoisyTCP · 检测 / 修复 / 缓解
 
  软件与界面 ──────────────────────────────────────────────────────────────────
-     8  sing-box 节点              ● 1.12.8 运行中
-     9  q（DNS 查询工具）          ○ 未安装
-    10  Go 语言                    ● go1.25.3
-    11  Docker + Compose           ▲ 28.5.1 未运行
-    12  SSH 登录面板（motd）       ● logo 20-DSH-32 系统信息面板
+     9  sing-box 节点              ● 1.12.8 运行中
+    10  q（DNS 查询工具）          ○ 未安装
+    11  Go 语言                    ● go1.25.3
+    12  Docker + Compose           ▲ 28.5.1 未运行
+    13  SSH 登录面板（motd）       ● logo 20-DSH-32 系统信息面板
 
  第三方脚本 运行时从上游下载，原样执行 ───────────────────────────────────────
-    13  TcpQuality 网络质量          ibsgss/TcpQuality
-    14  NodeQuality 综合测试       ▲ 结果会上传到 nodequality.com
-    15  流媒体解锁检测               1-stream/RegionRestrictionCheck
-    16  DD 重装：InstallNET        ▲ 清空系统盘 · leitbogioro/Tools
-    17  DD 重装：reinstall         ▲ 清空系统盘 · bin456789/reinstall
+    14  TcpQuality 网络质量          ibsgss/TcpQuality
+    15  NodeQuality 综合测试       ▲ 结果会上传
+    16  流媒体解锁检测               1-stream/RegionRestrictionCheck
+    17  DD 重装：InstallNET        ▲ 清空系统盘
+    18  DD 重装：reinstall         ▲ 清空系统盘
 
      0  退出
 ──────────────────────────────────────────────────────────────────────────────
+ › 按 CPU 级别安装 XanMod 内核，开启 BBR 等网络参数，需要重启
  ↑↓ 选择 · Enter 执行 · 输入编号直达 · q 退出
 ```
 
-右侧的状态在终端里是彩色的：<b>●</b> 绿色表示已安装 / 正常，<b>▲</b> 黄色表示需要注意、红色表示危险操作，<b>○</b> 灰色表示未安装。顶部的内存、磁盘占用条超过 70% 变黄，超过 90% 变红。
+右侧的状态在终端里是彩色的：<b>●</b> 绿色表示已安装 / 正常，<b>▲</b> 黄色表示需要注意、红色表示危险操作，<b>○</b> 灰色表示未安装。顶部的内存、磁盘占用条超过 70% 变黄，超过 90% 变红。底部 `›` 一行是高亮项的完整说明。
 
 ## 操作方式
 
@@ -67,7 +69,9 @@
 | 数字 | 直接输入编号，高亮会立即跳过去，再按 `Enter` 执行；`退格` 修改 |
 | `Home` `End` / `PgUp` `PgDn` | 跳到第一项、最后一项 / 一次移动 5 项 |
 | `Esc`、`←`、`q` | 子菜单里返回上一级；主菜单里按 `q` 退出 |
-| `Ctrl-C` | 正在运行的子脚本被中断，然后回到菜单；在菜单里则直接退出 |
+| `Ctrl-C` | 结束当前功能（包括它运行的子脚本），回到主菜单；在主菜单里则直接退出 |
+
+需要输入文字时（端口、主机名、参数等），可以用 `←` `→` `Home` `End` 移动光标修改，`Ctrl-U` 删除光标前的内容。直接回车取默认值（显示在 `[]` 里）。
 
 终端太矮时列表会自动滚动，底部横线会提示「↑ 上面还有 / ↓ 下面还有」；终端太窄时系统信息改成单列，过长的文字用省略号截断。
 
@@ -86,26 +90,27 @@
 | 5 | SSH 禁止密码登录 | `Debian/ssh-keyonly.sh` | 只允许密钥登录，可以直接粘贴公钥添加，一键恢复 |
 | 6 | 修改主机名 | `Debian/hostname.sh` | 同步 `/etc/hosts`，防止 cloud-init 重启后改回 |
 | 7 | 内核漏洞 CVE-2026-98432 | `Debian/cve-2026-98432.sh` | 检测内核是否受这个 9.8 分的远程漏洞影响，升级修复，或先用 nftables 临时缓解 |
+| 8 | 内核漏洞 CVE-2026-99288 | `Debian/cve-2026-99288.sh` | NoisyTCP：检测内核和网卡是否满足远程宕机的条件，升级修复，或先关 SYN cookie / 改单接收队列临时缓解 |
 
 **软件与界面**
 
 | 编号 | 功能 | 脚本 | 做什么 |
 |:-:|---|---|---|
-| 8 | sing-box | `Debian/singbox.sh` | 从官方 apt 源安装，配置 AnyTLS / AnyReality 节点并生成链接 |
-| 9 | q | `Debian/q.sh` | 添加官方 apt 源，安装 DNS 查询工具 [q](https://github.com/natesales/q) |
-| 10 | Go 语言 | `Debian/golong.sh` | 安装官方最新版或指定版本，带 sha256 校验 |
-| 11 | Docker + Compose | `Debian/docker.sh` | 从 Docker 官方源（或国内镜像）安装 Docker 和 Compose 插件 |
-| 12 | SSH 登录面板（motd） | `update-motd/` | SSH 登录时显示的 logo 和系统信息面板 |
+| 9 | sing-box | `Debian/singbox.sh` | 从官方 apt 源安装，配置 AnyTLS / AnyReality 节点并生成链接 |
+| 10 | q | `Debian/q.sh` | 添加官方 apt 源，安装 DNS 查询工具 [q](https://github.com/natesales/q) |
+| 11 | Go 语言 | `Debian/golong.sh` | 安装官方最新版或指定版本，带 sha256 校验 |
+| 12 | Docker + Compose | `Debian/docker.sh` | 从 Docker 官方源（或国内镜像）安装 Docker 和 Compose 插件 |
+| 13 | SSH 登录面板（motd） | `update-motd/` | SSH 登录时显示的 logo 和系统信息面板 |
 
-**第三方脚本**（不是本仓库的脚本，每次从上游下载最新版原样运行，详见 [13–17](#13-17-第三方脚本)）
+**第三方脚本**（不是本仓库的脚本，每次从上游下载最新版原样运行，详见 [14–18](#14-18-第三方脚本)）
 
 | 编号 | 功能 | 上游项目 | 注意 |
 |:-:|---|---|---|
-| 13 | TcpQuality | [ibsgss/TcpQuality](https://github.com/ibsgss/TcpQuality) | TCP 网络质量测试 |
-| 14 | NodeQuality | [LloydAsp/NodeQuality](https://github.com/LloydAsp/NodeQuality) | 硬件、IP 质量、网络、回程路由综合测试，**结果会上传** |
-| 15 | 流媒体解锁检测 | [1-stream/RegionRestrictionCheck](https://github.com/1-stream/RegionRestrictionCheck) | Netflix、Disney+、ChatGPT 等平台的地区解锁检测 |
-| 16 | DD 重装：InstallNET | [leitbogioro/Tools](https://github.com/leitbogioro/Tools) | 网络重装 Debian 等系统，**清空系统盘** |
-| 17 | DD 重装：reinstall | [bin456789/reinstall](https://github.com/bin456789/reinstall) | 重装为各种 Linux / Windows 或 dd 镜像，**清空系统盘** |
+| 14 | TcpQuality | [ibsgss/TcpQuality](https://github.com/ibsgss/TcpQuality) | TCP 网络质量测试 |
+| 15 | NodeQuality | [LloydAsp/NodeQuality](https://github.com/LloydAsp/NodeQuality) | 硬件、IP 质量、网络、回程路由综合测试，**结果会上传** |
+| 16 | 流媒体解锁检测 | [1-stream/RegionRestrictionCheck](https://github.com/1-stream/RegionRestrictionCheck) | Netflix、Disney+、ChatGPT 等平台的地区解锁检测 |
+| 17 | DD 重装：InstallNET | [leitbogioro/Tools](https://github.com/leitbogioro/Tools) | 网络重装 Debian 等系统，**清空系统盘** |
+| 18 | DD 重装：reinstall | [bin456789/reinstall](https://github.com/bin456789/reinstall) | 重装为各种 Linux / Windows 或 dd 镜像，**清空系统盘** |
 
 ## 功能说明
 
@@ -281,7 +286,38 @@ sudo bash Debian/cve-2026-98432.sh --fix     # 不提问，升级内核（不自
 </details>
 
 <details>
-<summary><b>8. sing-box（AnyTLS / AnyReality）</b></summary>
+<summary><b>8. 内核漏洞 CVE-2026-99288（NoisyTCP）</b>：检测依据、两种临时缓解的取舍</summary>
+
+<br>
+
+[CVE-2026-99288](https://www.cve.org/CVERecord?id=CVE-2026-99288)（[NoisyTCP](https://github.com/V4bel/NoisyTCP)）：Linux 内核 TCP established 无锁查找的竞态。一个 CPU 的查找拿着旧 socket 的地址时，另一个 CPU 释放它，又在同一地址分配出同元组的 SYN cookie request，查找拿到新对象后解引用 NULL listener，内核 panic。只要在监听 TCP 端口（Nginx、Apache、SSH 默认配置都算），远程未认证就能让整台主机宕机，容器跟着一起宕。影响 4.4 以来的内核。它和 CVE-2026-98432 是两个不同的漏洞，修好那个不代表修好这个。
+
+| 系统 / 分支 | 修复版本 |
+|---|---|
+| Debian 12 | 6.1.192-1（DLA-4906-1，Debian 自己移植的补丁） |
+| Debian 13 | 6.12.117-1（DSA-6628-1） |
+| Debian sid | 7.3.4-1 |
+| 上游 / XanMod | 6.12.117、6.18.63、7.3.4，7.4 及以上；5.10 ~ 6.6、7.2 分支上游还没有修复版 |
+
+- **检测**：先在正在运行的内核的 changelog（`/usr/share/doc/linux-image-$(uname -r)/changelog.gz`）里找 CVE 编号和补丁标题，找到就算已修复；找不到再按版本号判断（Debian 内核用 `uname -v` 里的包版本对照安全公告，XanMod 等按上游版本号）。同时列出所有已安装的内核，装了修复版但没重启时会提示。
+- **触发条件**：竞态需要两个 CPU 同时处理收包。脚本会检查 CPU 数、每块网卡的接收队列数和 RPS。单 CPU，或者网卡全是单接收队列、没开 RPS 时，本机不满足触发条件（仍建议升级）。
+- **修复**：升级已安装的内核元包，然后重启。没配 Debian 安全更新源时会给出要加的那一行；backports 内核目前没有修复版。
+- **临时缓解**（不用重启，二选一或都用）：
+  - **关闭 SYN cookie**：`net.ipv4.tcp_syncookies = 0`，写入 `/etc/sysctl.d/99-linux-tools-cve-2026-99288.conf`。挡住已公开的触发路径，但 SYN flood 时不再有 SYN cookie 兜底，漏洞本身还在。这个设置按网络命名空间生效，Docker、LXC 容器要各自设置：脚本会顺带改正在运行的容器（重启后恢复），长期要写进容器配置（如 `docker run --sysctl net.ipv4.tcp_syncookies=0`）。
+  - **单接收队列**：用 `ethtool -L` 把网卡减到 1 个接收队列，并关掉 RPS / RFS，竞态无从发生，覆盖所有触发路径。代价是所有收包都在一个 CPU 上，流量大的机器会损失吞吐；部分网卡驱动改队列数时会重置网卡，SSH 可能断开几秒。开机由 `lt-cve-2026-99288-rxq.service` 重新应用，原来的设置记在 `/etc/linux-tools/`，移除时恢复。
+- arm64 等弱内存序架构上，据报道还需要第二个补丁 `5b5d8f351dd9`（net: restore refcount ordering for lockless socket access），目前的修复版内核里还没有，脚本会提示。
+- 容器（LXC / OpenVZ）用的是宿主机内核，只能检测，修复要在宿主机上做。Ubuntu 会把补丁移植到旧版本号，changelog 里没写时脚本无法判断，请看 Ubuntu 安全公告或执行 `pro fix CVE-2026-99288`。
+
+```bash
+sudo bash Debian/cve-2026-99288.sh           # 交互式菜单
+sudo bash Debian/cve-2026-99288.sh --check   # 只检测：0 不受影响，1 受影响，2 等待重启，3 无法判断
+sudo bash Debian/cve-2026-99288.sh --fix     # 不提问，升级内核（不自动重启）
+```
+
+</details>
+
+<details>
+<summary><b>9. sing-box（AnyTLS / AnyReality）</b></summary>
 
 <br>
 
@@ -300,7 +336,7 @@ sudo bash Debian/singbox.sh --link      # 显示节点链接
 </details>
 
 <details>
-<summary><b>9. q（DNS 查询工具）</b></summary>
+<summary><b>10. q（DNS 查询工具）</b></summary>
 
 <br>
 
@@ -313,7 +349,7 @@ sudo bash Debian/q.sh
 </details>
 
 <details>
-<summary><b>10. Go 语言</b></summary>
+<summary><b>11. Go 语言</b></summary>
 
 <br>
 
@@ -327,7 +363,7 @@ sudo GO_VERSION=1.23.4 bash Debian/golong.sh  # 指定版本
 </details>
 
 <details>
-<summary><b>11. Docker + Docker Compose</b></summary>
+<summary><b>12. Docker + Docker Compose</b></summary>
 
 <br>
 
@@ -349,7 +385,7 @@ sudo bash Debian/docker.sh --uninstall                      # 卸载
 </details>
 
 <details>
-<summary><b>12. SSH 登录面板（motd）</b></summary>
+<summary><b>13. SSH 登录面板（motd）</b></summary>
 
 <br>
 
@@ -368,9 +404,9 @@ apt install wtmpdb libpam-wtmpdb
 
 </details>
 
-<a id="13-17-第三方脚本"></a>
+<a id="14-18-第三方脚本"></a>
 <details>
-<summary><b>13–17. 第三方脚本</b>：菜单为它们做了什么</summary>
+<summary><b>14–18. 第三方脚本</b>：菜单为它们做了什么</summary>
 
 <br>
 
@@ -378,21 +414,30 @@ apt install wtmpdb libpam-wtmpdb
 
 菜单为它们做的事只有这些：
 
+- 常用参数做成菜单选项，选中即可；需要别的参数时选「自定义参数」原样输入。
 - 下载成真实文件再用 `bash 文件 参数` 运行，不用 `bash <(curl ...)`。InstallNET.sh 出错时会执行 `bash $0`，reinstall.sh 会用 `$0` 读取自身，在 `/dev/fd/63` 上运行会出问题。
 - 把标准输入接到终端。这几个脚本用普通的 `read` 提问，用 `curl ... | bash` 打开菜单时 stdin 是管道，不接的话会读不到输入。
-- 运行前说明会做什么、询问常用参数，运行后按各脚本的实际行为解释结果（它们的退出码含义不同，见下表）。
+- 运行后按各脚本的实际行为解释结果（它们的退出码含义不同，见下表）。
 - Ctrl-C 只中断第三方脚本，然后回到菜单。
 
 | 编号 | 上游运行方式 | 菜单的处理 |
 |---|---|---|
-| 13 TcpQuality | `bash <(curl -fsSL https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh)` | 可以输入附加参数（如 `-v4`、`--intl`、`--all`、`--no-rootfs`），原样传给脚本。默认在临时 Debian rootfs 里测试，不往本机装软件 |
-| 14 NodeQuality | `bash <(curl -sL https://run.NodeQuality.com)` | 运行前提醒：结果会上传到 nodequality.com 生成分享链接（包含本机 IP）；它会挂载 `/proc` `/sys` `/dev` 并 chroot 到临时系统。它默认把工作目录建在**当前目录**，菜单固定加 `-d /root`。它无论成功失败都返回 1，菜单不按退出码判断，结束后检查有没有残留的工作目录 |
-| 15 流媒体解锁检测 | `bash <(curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/main/check.sh)` | 检测 Netflix、Disney+、YouTube Premium、ChatGPT 等各地区流媒体和 AI 平台能否使用。脚本自己会让你选检测地区（直接回车 = 全部）。可以输入附加参数（如 `-M 4` 只测 IPv4、`-M 6` 只测 IPv6、`-E` 英文输出、`-I <网卡>`、`-P <代理>`），原样传给脚本。本机缺 python3 或 jq 时它会用 apt 自动安装；结果只显示在屏幕上，不上传 |
-| 16 InstallNET.sh | `bash InstallNET.sh -debian 13 -pwd 密码 -port 22` | 选 Debian 13 / 12 或自定义参数；密码不回显、输入两次。**不设密码时新系统用公开的默认密码 `LeitboGi0ro`**（装 Alpine 时总是用它），菜单会明确提醒。它只写好 GRUB 启动项，不会自己重启；成功和失败都返回 1，菜单请你看输出里有没有 `[Finish]` 再决定是否重启 |
-| 17 reinstall.sh | `bash reinstall.sh debian 13 --ssh-port 22` | 选 Debian 13 / 12、Ubuntu 24.04 或自定义参数（如 `alpine 3.22`、`dd --img=<网址>`、`--ssh-key <公钥>`）。用户名和密码由脚本自己询问（留空则随机生成）。GitHub 下载失败时改用 cnb.cool 镜像。成功后可选：立即重启、取消这次重装（`reinstall.sh reset`）、稍后自己重启 |
+| 14 TcpQuality | `bash <(curl -fsSL https://raw.githubusercontent.com/ibsgss/TcpQuality/main/runTcpQuality.sh)` | 选项：默认、只测 IPv4（`-v4`）、国际线路（`--intl`）、全部（`--all`）、在本机运行（`--no-rootfs`）。默认在临时 Debian rootfs 里测试，不往本机装软件 |
+| 15 NodeQuality | `bash <(curl -sL https://run.NodeQuality.com)` | 选项：默认、只测 IPv4 / IPv6（`-4` / `-6`）、英文输出（`-E`）。菜单顶部提醒结果会上传到 nodequality.com（包含本机 IP）；它会挂载 `/proc` `/sys` `/dev` 并 chroot 到临时系统。它默认把工作目录建在**当前目录**，菜单固定加 `-d /root`。它无论成功失败都返回 1，菜单不按退出码判断，结束后检查有没有残留的工作目录 |
+| 16 流媒体解锁检测 | `bash <(curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/main/check.sh)` | 选项：默认、只测 IPv4 / IPv6（`-M 4` / `-M 6`）、英文输出（`-E`）。脚本自己会让你选检测地区（直接回车 = 全部）。本机缺 python3 或 jq 时它会用 apt 自动安装；结果只显示在屏幕上，不上传 |
+| 17 InstallNET.sh | `bash InstallNET.sh -debian 13 -pwd <密码> -port 22 -setdisk vda` | 见下面的重装向导。成功和失败都返回 1，菜单看输出里有没有 `[Finish]` 判断是否准备好 |
+| 18 reinstall.sh | `bash reinstall.sh debian 13 --username root --password <密码>` | 见下面的重装向导。GitHub 下载失败时改用 cnb.cool 镜像。回答 N 放弃时它也可能返回 0，菜单看输出里有没有 `Reboot will start` 判断是否准备好 |
+
+**两个 DD 重装的向导**，每一步都可以按 Esc 返回或 Ctrl-C 回到主菜单，最后确认之前不会改动系统：
+
+1. **选系统**。reinstall：Debian 13 / 12、Ubuntu 24.04 / 22.04、Alpine、Rocky、AlmaLinux、Fedora、Arch、Windows（11 / 10 / Server 2022，自动下载官方 ISO）、DD 镜像、netboot.xyz（不清空硬盘）。InstallNET：Debian 13 / 12、Ubuntu 24.04 / 22.04、Rocky 9、AlmaLinux 9、Kali、Windows 11、DD 镜像。都可以选「自定义参数」原样输入。
+2. **登录方式**：随机密码（推荐，16 位字母数字，重装前显示）、自己设置密码（不回显，输两次）、SSH 公钥（只有 reinstall 支持，可以填公钥、`github:用户名`、`gitlab:用户名` 或网址）。不再用 InstallNET 内置的公开默认密码；InstallNET 装 Ubuntu、Windows，或内存 2.2G 以下装 Rocky / AlmaLinux 时它不支持改密码，菜单会标出公开的默认密码，提醒装好后立刻修改。
+3. **SSH 端口**（Linux 才问）。
+4. **确认页**：列出要装的系统、登录方式、端口，**会被清空的硬盘**和**不动的硬盘**（带容量和挂载点），以及完整命令（密码打码），要求输入本机主机名才执行。系统分区跨了多块硬盘（LVM / RAID）时先让你选目标盘。
+5. **准备好之后**：可以立即重启、取消这次重装、查看刚才的输出，或稍后自己重启。取消 reinstall 用 `reinstall.sh reset`；取消 InstallNET 会重新生成 GRUB 配置（`update-grub`）并删除它放进来的安装器。
 
 > [!CAUTION]
-> 两个 DD 重装脚本会**清空整块系统盘**。运行前菜单会列出本机磁盘，并要求**输入本机主机名**确认；在容器里直接拒绝。请先备份，并确认自己会用服务商的 VNC / 控制台。
+> InstallNET 装 Debian / Kali 时，如果机器有 2 块以上硬盘并且有 LVM，**不加 `-setdisk` 会清空所有硬盘**（包括数据盘）。向导总会加上 `-setdisk <系统盘>`；用「自定义参数」时请自己加上。两个 DD 重装脚本都会**清空整块系统盘**；在容器里直接拒绝。请先备份，并确认自己会用服务商的 VNC / 控制台。
 
 </details>
 
@@ -471,6 +516,7 @@ sudo LT_ASCII=1 bash linux-tools.sh
 ├── Debian/
 │   ├── clear.sh
 │   ├── cve-2026-98432.sh
+│   ├── cve-2026-99288.sh
 │   ├── docker.sh
 │   ├── golong.sh
 │   ├── hostname.sh
@@ -504,4 +550,4 @@ bash build.sh
 - 为 Debian 12 和 Debian 13 编写，Ubuntu 等其他 apt 系发行版可能部分可用，但没有针对性处理。
 - 需要 bash 4 或更高版本，以及 `curl` 或 `wget`。
 - 菜单需要在交互式终端里运行。终端宽度至少 40 列，推荐 80 列以上。
-- 13–17 的第三方脚本运行时总是需要联网下载。
+- 14–18 的第三方脚本运行时总是需要联网下载。

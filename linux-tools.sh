@@ -50,6 +50,7 @@ SSH_KEYONLY="Debian/ssh-keyonly.sh"
 HOSTNAME_SH="Debian/hostname.sh"
 DOCKER_SH="Debian/docker.sh"
 CVE_98432_SH="Debian/cve-2026-98432.sh"
+CVE_99288_SH="Debian/cve-2026-99288.sh"
 SSH_CHECK="ssh-check.sh"
 
 # 第三方脚本：不在本仓库里，也不打包进整合版，每次都从上游原样下载最新版运行，不做任何修改
@@ -142,6 +143,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -150,11 +165,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -162,13 +180,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -321,15 +358,19 @@ human_kb() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -376,6 +417,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -413,7 +455,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -539,9 +585,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -830,27 +878,28 @@ build_main_menu() {
     menu_reset
     main_header
     menu_group "系统维护"
-    menu_item 1  "系统清理"                "info|旧内核、日志、缓存、Docker，逐项勾选"
-    menu_item 2  "Swap 管理"               "$(status_swap)"
-    menu_item 3  "XanMod 内核 + 网络优化"  "$(status_kernel)"
-    menu_item 4  "SSH 漏洞检查"            "info|CVE-2024-6387 regreSSHion，只检查"
-    menu_item 5  "SSH 禁止密码登录"        "$(status_ssh_login)"
-    menu_item 6  "修改主机名"              "info|当前 $(hostname 2>/dev/null)"
-    menu_item 7  "内核漏洞 CVE-2026-98432" "info|严重 9.8 $G_DOT 检测 / 升级修复 / 临时缓解"
+    menu_item 1  "系统清理"                "info|旧内核、日志、缓存、Docker" "先扫描每一项能释放多少空间，逐项勾选，确认后才删除；可以只预演"
+    menu_item 2  "Swap 管理"               "$(status_swap)" "添加、调整、删除 /swapfile，设置 swappiness"
+    menu_item 3  "XanMod 内核 + 网络优化"  "$(status_kernel)" "按 CPU 级别安装 XanMod 内核，开启 BBR 等网络参数，需要重启"
+    menu_item 4  "SSH 漏洞检查"            "info|CVE-2024-6387 regreSSHion" "只读取 OpenSSH 版本判断是否受影响，不做任何修改"
+    menu_item 5  "SSH 禁止密码登录"        "$(status_ssh_login)" "只允许密钥登录；应用前检查公钥，可以一键恢复"
+    menu_item 6  "修改主机名"              "info|当前 $(hostname 2>/dev/null)" "同步 /etc/hosts，防止 cloud-init 重启后改回"
+    menu_item 7  "内核漏洞 CVE-2026-98432" "info|9.8 分 $G_DOT 检测 / 修复 / 缓解" "TCP 握手 use-after-free：检测内核，升级修复，或先用 nftables 临时缓解"
+    menu_item 8  "内核漏洞 CVE-2026-99288" "info|NoisyTCP $G_DOT 检测 / 修复 / 缓解" "远程让主机宕机的 TCP 竞态：检测内核和网卡，升级修复，或先临时缓解"
     menu_group "软件与界面"
-    menu_item 8  "sing-box 节点"           "$(status_singbox)"
-    menu_item 9  "q（DNS 查询工具）"       "$(status_q)"
-    menu_item 10 "Go 语言"                 "$(status_go)"
-    menu_item 11 "Docker + Compose"        "$(status_docker)"
-    menu_item 12 "SSH 登录面板（motd）"    "$(status_motd)"
+    menu_item 9  "sing-box 节点"           "$(status_singbox)" "官方 apt 源安装，配置 AnyTLS / AnyReality 节点并生成链接"
+    menu_item 10 "q（DNS 查询工具）"       "$(status_q)" "添加官方 apt 源，安装或升级 q"
+    menu_item 11 "Go 语言"                 "$(status_go)" "安装官方最新版或指定版本到 /usr/local/go，带 sha256 校验"
+    menu_item 12 "Docker + Compose"        "$(status_docker)" "从 Docker 官方源（或国内镜像）安装、升级、卸载"
+    menu_item 13 "SSH 登录面板（motd）"    "$(status_motd)" "SSH 登录时显示的 logo 和系统信息面板"
     menu_group "第三方脚本" "运行时从上游下载，原样执行"
-    menu_item 13 "TcpQuality 网络质量"     "info|ibsgss/TcpQuality"
-    menu_item 14 "NodeQuality 综合测试"    "warn|结果会上传到 nodequality.com"
-    menu_item 15 "流媒体解锁检测"          "info|1-stream/RegionRestrictionCheck"
-    menu_item 16 "DD 重装：InstallNET"     "danger|清空系统盘 $G_DOT leitbogioro/Tools"
-    menu_item 17 "DD 重装：reinstall"      "danger|清空系统盘 $G_DOT bin456789/reinstall"
+    menu_item 14 "TcpQuality 网络质量"     "info|ibsgss/TcpQuality" "TCP 网络质量测试，可选只测 IPv4、国际线路、全部测试"
+    menu_item 15 "NodeQuality 综合测试"    "warn|结果会上传" "硬件、IP 质量、网络、回程路由综合测试，结果上传到 nodequality.com"
+    menu_item 16 "流媒体解锁检测"          "info|1-stream/RegionRestrictionCheck" "Netflix、Disney+、ChatGPT 等平台的地区解锁检测"
+    menu_item 17 "DD 重装：InstallNET"     "danger|清空系统盘" "leitbogioro/Tools：向导选系统、密码、端口，确认清空哪块硬盘后再执行"
+    menu_item 18 "DD 重装：reinstall"      "danger|清空系统盘" "bin456789/reinstall：Linux / Windows / DD 镜像，重启前可以取消"
     menu_blank
-    menu_item 0  "退出"
+    menu_item 0  "退出" "" "退出工具箱"
 }
 
 # -----------------------------------------------------------------------------
@@ -1077,7 +1126,8 @@ fetch_remote() {
 }
 
 # run_remote <脚本路径> [参数...]：原样运行，返回它的退出码。
-# 标准输入接到终端：这些脚本用普通的 read 提问，而用 curl ... | bash 打开菜单时 stdin 是管道
+# 标准输入接到终端：这些脚本用普通的 read 提问，而用 curl ... | bash 打开菜单时 stdin 是管道。
+# 设置了 RUN_LOG 时输出同时写进这个文件，用来判断结果（两个重装脚本的退出码不可靠）
 run_remote() {
     local path=$1 rc
     shift
@@ -1085,8 +1135,13 @@ run_remote() {
     run_banner "第三方脚本 ${path##*/}${1:+ $(mask_args "$@")}"
     printf '\n'
     trap ':' INT
-    bash "$path" "$@" </dev/tty
-    rc=$?
+    if [[ -n ${RUN_LOG:-} ]]; then
+        bash "$path" "$@" </dev/tty 2>&1 | tee "$RUN_LOG"
+        rc=${PIPESTATUS[0]}
+    else
+        bash "$path" "$@" </dev/tty
+        rc=$?
+    fi
     trap 'printf "\n"; exit 130' INT
     printf '\n'
     run_banner "结束"
@@ -1096,7 +1151,8 @@ run_remote() {
 # read_args <提示>：读一行参数，按空格拆分放进 ARGS（不支持引号）
 read_args() {
     ARGS=()
-    read -r -a ARGS -p " $YELLOW?$NC $1" </dev/tty || ARGS=()
+    read_tty " $YELLOW?$NC $1" || return 0
+    read -r -a ARGS <<<"$READ_LINE"
 }
 
 # mask_args <参数...>：显示用，把密码换成 ******
@@ -1117,25 +1173,6 @@ has_arg() {
     return 1
 }
 
-# ask_password <提示>：不回显，输入两次，结果放进 PASSWORD；直接回车得到空
-ask_password() {
-    local p1 p2 re='^[A-Za-z0-9_@%+=.,:-]{8,}$'
-    while true; do
-        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
-        printf '\n' >&2
-        [[ -z $p1 ]] && { PASSWORD=''; return; }
-        # InstallNET 把密码不加引号地传给 openssl，含空格、引号、$ 等字符会出错
-        if [[ ! $p1 =~ $re ]]; then
-            printf '   %s密码至少 8 位，只能包含字母、数字和 _@%%+=.,:-%s\n' "$RED" "$NC" >&2
-            continue
-        fi
-        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
-        printf '\n' >&2
-        [[ $p1 == "$p2" ]] && { PASSWORD=$p1; return; }
-        printf '   %s两次输入不一致。%s\n' "$RED" "$NC" >&2
-    done
-}
-
 ask_port() {
     local p
     while true; do
@@ -1150,15 +1187,33 @@ reboot_now() {
     sleep 5 && { systemctl reboot 2>/dev/null || reboot; }
 }
 
+# preset_menu <位置> <自定义时的说明>：先用 menu_item 列好各个选项，各项的参数放在关联数组
+# PRESET 里（以编号为键）；这里补上「自定义参数」和「返回」，选中的参数放进 ARGS。返回时返回 1
+preset_menu() {
+    menu_blank
+    menu_item c "自定义参数" "info|自己输入，原样传给脚本"
+    menu_item 0 "返回"
+    menu_run "$1" 0
+    case $MENU_CHOICE in
+        0) return 1 ;;
+        c) page "$1"; info " ${DIM}$2$NC"; printf '\n'; read_args "参数: " ;;
+        *) read -r -a ARGS <<<"${PRESET[$MENU_CHOICE]}" ;;
+    esac
+    page "$1"
+}
+
 do_tcpquality() {
-    local path rc
-    page "TcpQuality 网络质量测试"
-    info " ${DIM}第三方脚本 github.com/ibsgss/TcpQuality，从上游下载，原样运行${NC}"
-    printf '\n'
-    info " 默认下载一个临时的 Debian 根文件系统，在里面测试，不往本机装软件，结束后自动删除。"
-    info " 常用参数：-v4（只测 IPv4）、--intl、--all、--no-rootfs（直接在本机运行）、--help（查看全部）"
-    printf '\n'
-    read_args "附加参数（直接回车 = 默认）: "
+    local path rc crumb="TcpQuality 网络质量"
+    menu_reset
+    MENU_HEADER=(" ${DIM}第三方脚本 github.com/ibsgss/TcpQuality，从上游下载，原样运行。$NC"
+                 " ${DIM}默认在临时 Debian 根文件系统里测试，不往本机装软件，结束后自动删除。$NC")
+    declare -A PRESET=([1]='' [2]='-v4' [3]='--intl' [4]='--all' [5]='--no-rootfs')
+    menu_item 1 "默认测试"     "info|不加参数"
+    menu_item 2 "只测 IPv4"    "info|-v4"
+    menu_item 3 "国际线路"     "info|--intl"
+    menu_item 4 "全部测试"     "info|--all，耗时最长"
+    menu_item 5 "在本机运行"   "warn|--no-rootfs" "不用临时系统，直接在本机测试，可能往本机装依赖"
+    preset_menu "$crumb" "常用参数：-v4、--intl、--all、--no-rootfs、--help（查看全部）" || return 0
     path=$(fetch_remote runTcpQuality.sh "$TCPQUALITY_URL") || { pause; return; }
     run_remote "$path" "${ARGS[@]}"
     rc=$?
@@ -1171,20 +1226,17 @@ do_tcpquality() {
 }
 
 do_nodequality() {
-    local path rc
-    page "NodeQuality 综合测试"
-    info " ${DIM}第三方脚本 github.com/LloydAsp/NodeQuality，从上游下载，原样运行${NC}"
-    printf '\n'
-    info " 会依次询问要做哪些测试：硬件质量、IP 质量、网络质量、回程路由（直接回车 = 都做）。"
-    info " 做法：下载一个临时测试系统到 /root/.nodequality<时间>，挂载 /proc /sys /dev 后"
-    info " chroot 进去测试，结束后卸载并删除。"
-    printf '\n'
-    warn "测试结果会上传到 nodequality.com 生成分享链接，内容包括本机 IP 和 IP 质量检测结果。"
-    printf '\n'
-    info " 可选参数：-4（只测 IPv4）、-6（只测 IPv6）、-E（英文输出）"
-    printf '\n'
-    ask_yn "继续吗？" y || return 0
-    read_args "附加参数（直接回车 = 默认）: "
+    local path rc crumb="NodeQuality 综合测试"
+    menu_reset
+    MENU_HEADER=(" $YELLOW$G_WARN 测试结果会上传到 nodequality.com 生成分享链接，包括本机 IP 和 IP 质量检测结果。$NC"
+                 " ${DIM}开始后会问要做哪些测试（硬件、IP 质量、网络、回程路由，直接回车 = 都做）。$NC"
+                 " ${DIM}临时测试系统放在 /root/.nodequality<时间>，chroot 进去测试，结束后删除。$NC")
+    declare -A PRESET=([1]='' [2]='-4' [3]='-6' [4]='-E')
+    menu_item 1 "开始测试"     "info|IPv4 和 IPv6 都测"
+    menu_item 2 "只测 IPv4"    "info|-4"
+    menu_item 3 "只测 IPv6"    "info|-6"
+    menu_item 4 "英文输出"     "info|-E"
+    preset_menu "$crumb" "可选参数：-4、-6、-E（英文输出）。工作目录固定为 /root，不要传 -d。" || return 0
     if has_arg -d "${ARGS[@]}" || has_arg -D "${ARGS[@]}"; then
         warn "工作目录固定为 /root，不能再传 -d，请去掉后重试。"
         pause; return
@@ -1202,17 +1254,17 @@ do_nodequality() {
 }
 
 do_regioncheck() {
-    local path rc
-    page "流媒体解锁检测"
-    info " ${DIM}第三方脚本 github.com/1-stream/RegionRestrictionCheck，从上游下载，原样运行${NC}"
-    printf '\n'
-    info " 检测本机 IP 能否使用 Netflix、Disney+、YouTube Premium、ChatGPT 等各地区的流媒体和 AI 平台。"
-    info " 开始后会让你选检测地区（台湾、香港、日本、北美、欧洲、AI 平台等），直接回车 = 全部地区。"
-    info " 本机没有 python3 或 jq 时，它会用 apt 自动安装。检测结果只显示在屏幕上，不上传。"
-    printf '\n'
-    info " 常用参数：-M 4（只测 IPv4）、-M 6（只测 IPv6）、-E（英文输出）、-I <网卡>、-P <代理地址>"
-    printf '\n'
-    read_args "附加参数（直接回车 = 默认）: "
+    local path rc crumb="流媒体解锁检测"
+    menu_reset
+    MENU_HEADER=(" ${DIM}第三方脚本 github.com/1-stream/RegionRestrictionCheck，从上游下载，原样运行。$NC"
+                 " ${DIM}检测 Netflix、Disney+、YouTube Premium、ChatGPT 等平台能否使用，结果不上传。$NC"
+                 " ${DIM}开始后会让你选检测地区，直接回车 = 全部。没有 python3、jq 时它会自动安装。$NC")
+    declare -A PRESET=([1]='' [2]='-M 4' [3]='-M 6' [4]='-E')
+    menu_item 1 "开始检测"     "info|IPv4 和 IPv6 都测"
+    menu_item 2 "只测 IPv4"    "info|-M 4"
+    menu_item 3 "只测 IPv6"    "info|-M 6"
+    menu_item 4 "英文输出"     "info|-E"
+    preset_menu "$crumb" "常用参数：-M 4、-M 6、-E（英文）、-I <网卡>、-P <代理地址>" || return 0
     path=$(fetch_remote RegionRestrictionCheck.sh "$REGIONCHECK_URL") || { pause; return; }
     run_remote "$path" "${ARGS[@]}"
     rc=$?
@@ -1224,6 +1276,143 @@ do_regioncheck() {
     pause
 }
 
+# ---- DD 重装系统 --------------------------------------------------------------
+# 两个向导的步骤一样：选系统 → 登录方式 → SSH 端口 → 确认要清空的硬盘 → 输入主机名确认 → 运行。
+# 任何一步按 Esc 或 Ctrl-C 都会回到菜单，最后确认之前不会改动系统。
+
+mem_mb() { awk '/^MemTotal:/ { print int($2 / 1024); exit }' /proc/meminfo; }
+
+# gen_password：16 位随机密码，只含字母和数字，两个重装脚本都能原样传递
+gen_password() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 16; }
+
+# root_disks：放 / 的物理硬盘（LVM、RAID 时可能有多块）放进 ROOT_DISKS，如 (vda)
+root_disks() {
+    local src
+    ROOT_DISKS=()
+    src=$(findmnt -no SOURCE / 2>/dev/null)
+    src=${src%%\[*}     # btrfs 子卷写成 /dev/vda1[/@]
+    [[ -b $src ]] || return 0
+    mapfile -t ROOT_DISKS < <(lsblk -nrso NAME,TYPE "$src" 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort -u)
+}
+
+# disk_desc <硬盘名>：「vda 20G，挂载 / /boot」，放进 DISK_DESC
+disk_desc() {
+    local size mnts
+    size=$(lsblk -dno SIZE "/dev/$1" 2>/dev/null | tr -d ' ')
+    mnts=$(lsblk -nro MOUNTPOINT "/dev/$1" 2>/dev/null | awk 'NF' | sort -u | paste -sd' ')
+    DISK_DESC="$1 ${size:-?}${mnts:+，挂载 $mnts}"
+}
+
+# disk_rows <要清空的硬盘...>：确认页里「清空」「不动」两行，放进 DISK_ROWS
+disk_rows() {
+    local d wipe=() keep=() all
+    DISK_ROWS=()
+    for d in "$@"; do disk_desc "$d"; wipe+=("$DISK_DESC"); done
+    while read -r d; do
+        [[ -n $d ]] || continue
+        has_arg "$d" "$@" && continue
+        disk_desc "$d"; keep+=("$DISK_DESC")
+    done < <(lsblk -dnro NAME,TYPE 2>/dev/null | awk '$2 == "disk" { print $1 }')
+    printf -v all '%s；' "${wipe[@]}"
+    kv 清空硬盘 "$RED$BOLD${all%；}$NC$RED（所有分区、所有数据）$NC"; DISK_ROWS+=("$KV")
+    if (( ${#keep[@]} )); then
+        printf -v all '%s；' "${keep[@]}"
+        kv 不动的盘 "$GREEN${all%；}$NC"; DISK_ROWS+=("$KV")
+    fi
+}
+
+# choose_root_disk <位置>：/ 只在一块盘上时直接用它；跨多块盘时让用户选，结果放进 TARGET_DISK
+choose_root_disk() {
+    local d
+    root_disks
+    TARGET_DISK=${ROOT_DISKS[0]:-}
+    if [[ -z $TARGET_DISK ]]; then
+        warn "找不到系统盘（/ 不在普通块设备上），无法继续。"
+        return 1
+    fi
+    (( ${#ROOT_DISKS[@]} > 1 )) || return 0
+    menu_reset
+    MENU_HEADER=(" $YELLOW$G_WARN 系统分区跨了 ${#ROOT_DISKS[@]} 块硬盘（LVM / RAID），请选择把新系统装到哪一块。$NC"
+                 " ${DIM}选中的那块会被清空，其他硬盘不动。$NC")
+    for d in "${ROOT_DISKS[@]}"; do disk_desc "$d"; menu_item "$d" "$d" "warn|$DISK_DESC"; done
+    menu_blank
+    menu_item 0 "返回"
+    menu_run "$1 $G_ARROW 目标硬盘" 0
+    [[ $MENU_CHOICE == 0 ]] && return 1
+    TARGET_DISK=$MENU_CHOICE
+}
+
+# choose_login <位置> <是否支持公钥 0|1> <密码规则正则> <规则说明>：选登录方式，结果放进
+#   LOGIN_KIND  random / password / key
+#   LOGIN_VALUE 密码或公钥
+choose_login() {
+    local crumb="$1 $G_ARROW 登录方式" key=$2 re=$3 rule=$4
+    while true; do
+        menu_reset
+        MENU_HEADER=(" ${DIM}新系统管理员账号的登录方式。$NC")
+        menu_item 1 "随机密码"     "on|推荐" "生成 16 位字母数字密码，重装前显示在屏幕上，请记下来"
+        menu_item 2 "自己设置密码" "info|输入时不显示" "$rule"
+        (( key )) && menu_item 3 "SSH 公钥" "info|只能用密钥登录" "粘贴公钥，或填 github:用户名 / gitlab:用户名 / 公钥文件的网址"
+        menu_blank
+        menu_item 0 "返回"
+        menu_run "$crumb" 0 1
+        case $MENU_CHOICE in
+            1)  LOGIN_KIND=random; LOGIN_VALUE=$(gen_password)
+                [[ ${#LOGIN_VALUE} == 16 ]] || { warn "生成随机密码失败"; return 1; }
+                return 0 ;;
+            2)  page "$crumb"
+                info " ${DIM}$rule$NC"
+                printf '\n'
+                ask_secret "新系统的密码（不显示，直接回车 = 返回上一步）" "$re" "$rule"
+                [[ -n $SECRET ]] || continue
+                LOGIN_KIND=password; LOGIN_VALUE=$SECRET
+                return 0 ;;
+            3)  page "$crumb"
+                info " ${DIM}可以填：公钥本身（ssh-ed25519 AAAA...）、github:用户名、gitlab:用户名，或公钥文件的网址。$NC"
+                printf '\n'
+                read_tty " $YELLOW?$NC 公钥（直接回车 = 返回上一步）: " || continue
+                [[ -n $READ_LINE ]] || continue
+                if [[ $READ_LINE == -----* ]]; then
+                    warn "这是私钥！请粘贴 .pub 文件里的公钥。"; pause; continue
+                fi
+                if [[ ! $READ_LINE =~ ^((ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521))\ [A-Za-z0-9+/=]+|(gh|github|gl|gitlab):[A-Za-z0-9_.-]+|https?://[^[:space:]]+)([[:space:]].*)?$ ]]; then
+                    warn "看起来不是公钥，也不是 github:用户名 或网址。"; pause; continue
+                fi
+                LOGIN_KIND=key; LOGIN_VALUE=$READ_LINE
+                return 0 ;;
+            *)  return 1 ;;
+        esac
+    done
+}
+
+# login_desc <用户名>：确认页里显示的登录方式
+login_desc() {
+    case $LOGIN_KIND in
+        random)   printf '用户 %s，随机密码 %s%s%s' "$1" "$BOLD$CYAN" "$LOGIN_VALUE" "$NC" ;;
+        password) printf '用户 %s，你设置的密码' "$1" ;;
+        key)      printf '用户 %s，SSH 公钥 %s' "$1" "${LOGIN_VALUE:0:40}" ;;
+    esac
+}
+
+# dd_confirm <位置> <要执行的命令> <确认页的行...>：显示确认页，要求输入本机主机名
+dd_confirm() {
+    local crumb=$1 cmd=$2 name
+    shift 2
+    page "$crumb $G_ARROW 确认"
+    printf '%s\n' "$@"
+    kv 执行命令 "$DIM$cmd$NC"; info "$KV"
+    printf '\n'
+    info " ${DIM}开始前请确认：数据已经备份；会用服务商的 VNC / 控制台（网络配置不对时只能从那里救）。$NC"
+    printf '\n'
+    name=$(hostname 2>/dev/null)
+    name=${name:-yes}
+    read_tty " $RED?$NC 确认重装请输入本机主机名 $BOLD$name$NC（输入别的 = 取消）: " || READ_LINE=''
+    if [[ $READ_LINE != "$name" ]]; then
+        info " 已取消，没有做任何修改。"
+        return 1
+    fi
+}
+
 # 两个重装脚本共用：容器里不能重装
 dd_container_check() {
     (( IS_CONTAINER )) || return 0
@@ -1233,149 +1422,276 @@ dd_container_check() {
     return 1
 }
 
-# 选好系统之后、执行之前的提醒
-dd_precheck() {
-    warn "重装会清空整块系统盘（所有分区、所有数据），无法恢复！"
-    info "   开始前请确认：数据已经备份；会用服务商的 VNC / 控制台（网络配置不对时只能从那里救）。"
-    if command -v lsblk >/dev/null 2>&1; then
-        printf '\n'
-        info " ${DIM}本机磁盘：${NC}"
-        lsblk -d -o NAME,SIZE,TYPE,MODEL 2>/dev/null | sed 's/^/   /'
-    fi
-    printf '\n'
-}
-
-# dd_confirm <要显示的命令>：要求输入主机名确认
-dd_confirm() {
-    local name reply
-    name=$(hostname 2>/dev/null)
-    name=${name:-yes}
-    printf '\n 将要执行：%s%s%s\n\n' "$BOLD" "$1" "$NC"
-    read -r -p " $RED?$NC 确认重装请输入本机主机名 $BOLD$name$NC: " reply </dev/tty || reply=''
-    if [[ $reply != "$name" ]]; then
-        info " 输入不一致，已取消，没有做任何修改。"
-        return 1
-    fi
-}
-
-do_installnet() {
-    local path rc c port args=() crumb="DD 重装 $G_ARROW InstallNET"
+# ---- reinstall（bin456789/reinstall）----
+do_reinstall() {
+    local crumb="DD 重装 $G_ARROW reinstall" c os=() args=() user=root port path rc label rows=() custom=0 log
     dd_container_check || return
+    LOGIN_KIND=''
     menu_reset
-    MENU_HEADER=(" $RED$G_WARN 重装会清空整块系统盘（所有分区、所有数据），无法恢复！$NC"
-                 " ${DIM}只写好 GRUB 启动项，手动重启后才开始重装。${NC}"
-                 " ${DIM}第三方脚本 leitbogioro/Tools，从上游下载，原样运行。${NC}")
-    menu_item 1 "Debian 13" "info|trixie"
-    menu_item 2 "Debian 12" "info|bookworm"
-    menu_item 3 "自定义参数" "info|如 -ubuntu 24.04、-dd <镜像网址>、-mirror <源>"
+    MENU_HEADER=(" $RED$G_WARN 重装会清空系统盘（所有分区、所有数据），无法恢复！$NC"
+                 " ${DIM}第三方脚本 bin456789/reinstall，从上游下载，原样运行。重启后才开始，重启前可以取消。$NC")
+    menu_group "Linux"
+    menu_item 1  "Debian 13"      "info|trixie"            "Debian 官方安装程序，内存 256M 以上"
+    menu_item 2  "Debian 12"      "info|bookworm"          "Debian 官方安装程序，内存 256M 以上"
+    menu_item 3  "Ubuntu 24.04"   "info|noble"             "官方云镜像，内存 512M 以上"
+    menu_item 4  "Ubuntu 22.04"   "info|jammy"             "官方云镜像，内存 512M 以上"
+    menu_item 5  "Alpine"         "info|最新版"            "内存 256M 以上，占用最小"
+    menu_item 6  "Rocky Linux"    "info|最新版"            "内存不到 1G 时自动改用云镜像"
+    menu_item 7  "AlmaLinux"      "info|最新版"            "内存不到 1G 时自动改用云镜像"
+    menu_item 8  "Fedora"         "info|最新版"            "内存不到 1G 时自动改用云镜像"
+    menu_item 9  "Arch Linux"     "info|滚动更新"          "内存 512M 以上"
+    menu_group "其他"
+    menu_item 10 "Windows"        "info|自动下载官方 ISO"  "内存 1G、硬盘 25G 以上；用户 administrator，远程桌面端口 3389"
+    menu_item 11 "DD 镜像"        "info|自己提供镜像网址"  "raw / vhd 镜像，可以是 .gz .xz .zst 压缩包"
+    menu_item 12 "netboot.xyz"    "on|不清空硬盘"          "重启进入 netboot.xyz 网络启动菜单，再用 VNC 自己选系统安装"
+    menu_item 13 "自定义参数"     "info|如 alpine 3.22 --hold 1" "原样传给 reinstall.sh，登录方式等由它自己询问"
     menu_blank
     menu_item 0 "返回"
     menu_run "$crumb" 0
     c=$MENU_CHOICE
-    [[ $c == 0 ]] && return
-    page "$crumb"
-    dd_precheck
     case $c in
-        1) args=(-debian 13) ;;
-        2) args=(-debian 12) ;;
-        3) read_args "参数: "; args=("${ARGS[@]}"); (( ${#args[@]} )) || return 0 ;;
+        1) os=(debian 13); label="Debian 13" ;;
+        2) os=(debian 12); label="Debian 12" ;;
+        3) os=(ubuntu 24.04); label="Ubuntu 24.04" ;;
+        4) os=(ubuntu 22.04); label="Ubuntu 22.04" ;;
+        5) os=(alpine); label="Alpine（最新版）" ;;
+        6) os=(rocky); label="Rocky Linux（最新版）" ;;
+        7) os=(almalinux); label="AlmaLinux（最新版）" ;;
+        8) os=(fedora); label="Fedora（最新版）" ;;
+        9) os=(arch); label="Arch Linux" ;;
+        10)
+            menu_reset
+            MENU_HEADER=(" ${DIM}reinstall 会去微软官网找对应的 ISO；找不到时会让你粘贴下载直链。$NC")
+            menu_item 1 "Windows 11 专业版"         "info|中文"
+            menu_item 2 "Windows 10 专业版"         "info|中文"
+            menu_item 3 "Windows Server 2022"       "info|数据中心版，中文"
+            menu_item 4 "Windows 11 专业版（英文）" "info|en-us"
+            menu_blank
+            menu_item 0 "返回"
+            menu_run "$crumb $G_ARROW Windows" 0
+            case $MENU_CHOICE in
+                1) os=(windows --image-name "Windows 11 Pro" --lang zh-cn); label="Windows 11 专业版（中文）" ;;
+                2) os=(windows --image-name "Windows 10 Pro" --lang zh-cn); label="Windows 10 专业版（中文）" ;;
+                3) os=(windows --image-name "Windows Server 2022 SERVERDATACENTER" --lang zh-cn); label="Windows Server 2022 数据中心版（中文）" ;;
+                4) os=(windows --image-name "Windows 11 Pro" --lang en-us); label="Windows 11 专业版（英文）" ;;
+                *) return 0 ;;
+            esac
+            user=administrator ;;
+        11)
+            page "$crumb $G_ARROW DD 镜像"
+            read_tty " $YELLOW?$NC 镜像网址（直接回车 = 返回）: " || return 0
+            [[ -n $READ_LINE ]] || return 0
+            [[ $READ_LINE =~ ^https?://[^[:space:]]+$ ]] || { warn "网址要以 http:// 或 https:// 开头。"; pause; return 0; }
+            os=(dd --img "$READ_LINE"); label="DD 镜像 ${READ_LINE##*/}" ;;
+        12) os=(netboot.xyz); label="netboot.xyz" ;;
+        13)
+            page "$crumb $G_ARROW 自定义参数"
+            info " ${DIM}例如：alpine 3.22、debian 13 --ci、dd --img=<网址>、--help。$NC"
+            info " ${DIM}没有给 --password / --ssh-key 时，reinstall.sh 会自己问密码（输入的密码会显示在屏幕上）。$NC"
+            printf '\n'
+            read_args "参数（直接回车 = 返回）: "
+            (( ${#ARGS[@]} )) || return 0
+            os=("${ARGS[@]}"); label="自定义：${ARGS[*]}"; custom=1 ;;
+        *) return 0 ;;
     esac
-    if [[ $c != 3 ]]; then
-        info " 不设置密码时，InstallNET 会用它内置的公开默认密码 $INSTALLNET_DEFAULT_PW。"
-        ask_password "新系统的 root 密码（不显示；直接回车 = 用默认密码）"
-        [[ -n $PASSWORD ]] && args+=(-pwd "$PASSWORD")
-        port=$(ask_port "新系统的 SSH 端口")
-        args+=(-port "$port")
-    fi
-    if has_arg -alpine "${args[@]}"; then
-        warn "装 Alpine 时 InstallNET 一律使用默认密码 $INSTALLNET_DEFAULT_PW（-pwd 无效），装好后请立刻修改。"
-    elif ! has_arg -pwd "${args[@]}" && ! has_arg -password "${args[@]}"; then
-        warn "没有设置密码，新系统的 root 密码将是公开的默认密码 $INSTALLNET_DEFAULT_PW，装好后请立刻修改。"
-    fi
-    dd_confirm "bash InstallNET.sh $(mask_args "${args[@]}")" || { pause; return; }
-    path=$(fetch_remote InstallNET.sh "$INSTALLNET_URL") || { pause; return; }
-    run_remote "$path" "${args[@]}"
-    rc=$?
-    if (( rc == 130 )); then
-        warn "已中断（Ctrl-C）。重启前请确认 GRUB 默认启动项没有被改动。"
+
+    if has_arg -h "${os[@]}" || has_arg --help "${os[@]}"; then
+        path=$(fetch_remote reinstall.sh "$REINSTALL_URL" "$REINSTALL_URL_CN") || { pause; return; }
+        run_remote "$path" "${os[@]}"
         pause; return
     fi
-    # 准备成功时 InstallNET 也是 exit 1，只能看它的输出
-    info " InstallNET 成功和失败都返回退出码 1，请看上面最后几行："
-    info "   $G_DOT [Finish] Input 'reboot' to continue ...  表示准备好了，重启后开始重装"
-    info "   $G_DOT [Error] ...                               表示失败，按提示处理"
-    printf '\n'
-    if ask_yn "已经看到 [Finish]，现在重启开始重装吗？" n; then
-        reboot_now
-    else
-        info " 稍后执行 reboot 即可开始重装。"
+
+    args=("${os[@]}")
+    kv 安装系统 "$BOLD$label$NC"; rows+=("$KV")
+    if (( ! custom && c != 12 )); then
+        # Windows 不支持公钥
+        choose_login "$crumb" $(( c != 10 )) '^[^[:space:]]{8,}$' "密码至少 8 位，不能有空格。" || return 0
+        args+=(--username "$user")
+        if [[ $LOGIN_KIND == key ]]; then args+=(--ssh-key "$LOGIN_VALUE"); else args+=(--password "$LOGIN_VALUE"); fi
+        kv 登录方式 "$(login_desc "$user")"; rows+=("$KV")
+        (( c == 11 )) && { kv "" "${DIM}DD 镜像：这个账号只在安装过程中用来 SSH 查看进度，新系统的账号由镜像决定$NC"; rows+=("$KV"); }
+        if (( c <= 9 )); then
+            page "$crumb $G_ARROW SSH 端口"
+            port=$(ask_port "新系统的 SSH 端口")
+            [[ $port != 22 ]] && args+=(--ssh-port "$port")
+            kv "SSH 端口" "$port"; rows+=("$KV")
+        fi
     fi
-    pause
+    if (( c == 12 )); then
+        kv 硬盘 "$GREEN不清空，只是重启进入 netboot.xyz$NC"; rows+=("$KV")
+    else
+        choose_root_disk "$crumb" || { pause; return; }
+        (( ${#ROOT_DISKS[@]} > 1 )) && args+=(--target-disk "$TARGET_DISK")
+        disk_rows "$TARGET_DISK"; rows+=("${DISK_ROWS[@]}")
+    fi
+    kv 内存 "$(mem_mb) MB"; rows+=("$KV")
+
+    dd_confirm "$crumb" "bash reinstall.sh $(mask_args "${args[@]}")" "${rows[@]}" || { pause; return; }
+    path=$(fetch_remote reinstall.sh "$REINSTALL_URL" "$REINSTALL_URL_CN") || { pause; return; }
+    log="$WORK_DIR/reinstall.log"
+    RUN_LOG=$log run_remote "$path" "${args[@]}"
+    rc=$?
+    # 在它的 y/N 提示里回答 N 时也会返回 0，以最后的提示为准
+    if (( rc == 0 )) && grep -q 'Reboot will start' "$log" 2>/dev/null; then
+        dd_ready "$crumb" "$log" reinstall "$path"
+    elif (( rc == 130 )); then
+        warn "已中断（Ctrl-C）。如果引导已经写好，重启前可以执行：bash reinstall.sh reset"
+        pause
+    else
+        warn "reinstall.sh 没有准备好重装（退出码 $rc），请查看上面的输出。重启后仍是原系统。"
+        pause
+    fi
 }
 
-do_reinstall() {
-    local path rc c port args=() crumb="DD 重装 $G_ARROW reinstall"
+# ---- InstallNET（leitbogioro/Tools）----
+do_installnet() {
+    local crumb="DD 重装 $G_ARROW InstallNET" c args=() label path rc rows=() image=0 custom=0 log mem port
     dd_container_check || return
+    LOGIN_KIND=''
+    mem=$(mem_mb)
     menu_reset
-    MENU_HEADER=(" $RED$G_WARN 重装会清空整块系统盘（所有分区、所有数据），无法恢复！$NC"
-                 " ${DIM}可装各种 Linux、Windows 或 dd 镜像；重启后才开始，重启前可以取消。${NC}"
-                 " ${DIM}第三方脚本 bin456789/reinstall，从上游下载，原样运行。${NC}")
-    menu_item 1 "Debian 13"    "info|trixie"
-    menu_item 2 "Debian 12"    "info|bookworm"
-    menu_item 3 "Ubuntu 24.04" "info|noble"
-    menu_item 4 "自定义参数"   "info|如 alpine 3.22、dd --img=<网址>、--help"
+    MENU_HEADER=(" $RED$G_WARN 重装会清空系统盘（所有分区、所有数据），无法恢复！$NC"
+                 " ${DIM}第三方脚本 leitbogioro/Tools，从上游下载，原样运行。只写好 GRUB 启动项，重启后才开始。$NC")
+    menu_group "Linux"
+    menu_item 1  "Debian 13"      "info|trixie"         "Debian 官方安装程序，内存 384M 以上"
+    menu_item 2  "Debian 12"      "info|bookworm"       "Debian 官方安装程序，内存 384M 以上"
+    menu_item 3  "Ubuntu 24.04"   "warn|固定默认密码"   "云镜像安装，InstallNET 不能改密码，root 密码是公开的 $INSTALLNET_DEFAULT_PW"
+    menu_item 4  "Ubuntu 22.04"   "warn|固定默认密码"   "云镜像安装，InstallNET 不能改密码，root 密码是公开的 $INSTALLNET_DEFAULT_PW"
+    menu_item 5  "Rocky Linux 9"  "info|内存 2.2G 以上" "内存 2.2G 以下时改用云镜像，此时密码固定为 $INSTALLNET_DEFAULT_PW"
+    menu_item 6  "AlmaLinux 9"    "info|内存 2.2G 以上" "内存 2.2G 以下时改用云镜像，此时密码固定为 $INSTALLNET_DEFAULT_PW"
+    menu_item 7  "Kali"           "info|rolling"        "Kali 官方安装程序"
+    menu_group "其他"
+    menu_item 8  "Windows 11"     "warn|固定默认密码"   "用户 Administrator，密码 Teddysun.com，远程桌面 3389；硬盘至少 15G"
+    menu_item 9  "DD 镜像"        "info|自己提供镜像网址" "账号密码由镜像决定"
+    menu_item 10 "自定义参数"     "info|如 -debian 11 -mirror <源>" "原样传给 InstallNET.sh"
     menu_blank
     menu_item 0 "返回"
     menu_run "$crumb" 0
     c=$MENU_CHOICE
-    [[ $c == 0 ]] && return
-    page "$crumb"
     case $c in
-        1) args=(debian 13) ;;
-        2) args=(debian 12) ;;
-        3) args=(ubuntu 24.04) ;;
-        4) read_args "参数: "; args=("${ARGS[@]}"); (( ${#args[@]} )) || return 0 ;;
+        1) args=(-debian 13); label="Debian 13" ;;
+        2) args=(-debian 12); label="Debian 12" ;;
+        3) args=(-ubuntu 24.04); label="Ubuntu 24.04"; image=1 ;;
+        4) args=(-ubuntu 22.04); label="Ubuntu 22.04"; image=1 ;;
+        5) args=(-rocky 9); label="Rocky Linux 9"; (( mem <= 2250 )) && image=1 ;;
+        6) args=(-almalinux 9); label="AlmaLinux 9"; (( mem <= 2250 )) && image=1 ;;
+        7) args=(-kali rolling); label="Kali rolling" ;;
+        8) args=(-windows 11); label="Windows 11"; image=2 ;;
+        9)
+            page "$crumb $G_ARROW DD 镜像"
+            read_tty " $YELLOW?$NC 镜像网址（直接回车 = 返回）: " || return 0
+            [[ -n $READ_LINE ]] || return 0
+            [[ $READ_LINE =~ ^https?://[^[:space:]]+$ ]] || { warn "网址要以 http:// 或 https:// 开头。"; pause; return 0; }
+            args=(-dd "$READ_LINE"); label="DD 镜像 ${READ_LINE##*/}"; image=3 ;;
+        10)
+            page "$crumb $G_ARROW 自定义参数"
+            info " ${DIM}例如：-debian 11、-debian 13 -mirror <源>、-dd <网址>。不传 -pwd 时 root 密码是公开的 $INSTALLNET_DEFAULT_PW。$NC"
+            info " ${DIM}注意：有 2 块以上硬盘并且有 LVM 时，Debian / Kali 不加 -setdisk 会清空所有硬盘。$NC"
+            printf '\n'
+            read_args "参数（直接回车 = 返回）: "
+            (( ${#ARGS[@]} )) || return 0
+            args=("${ARGS[@]}"); label="自定义：${ARGS[*]}"; custom=1 ;;
+        *) return 0 ;;
     esac
-    local help=0
-    has_arg -h "${args[@]}" || has_arg --help "${args[@]}" && help=1
-    (( help )) || dd_precheck
-    if [[ $c != 4 ]]; then
-        port=$(ask_port "新系统的 SSH 端口")
-        [[ $port != 22 ]] && args+=(--ssh-port "$port")
-        info " 用户名和密码由 reinstall.sh 自己询问（输入时会显示在屏幕上；密码留空则随机生成，结束时显示）。"
-        info " 想用密钥登录请选「自定义参数」，加上 --ssh-key <公钥>。"
+
+    kv 安装系统 "$BOLD$label$NC"; rows+=("$KV")
+    if (( ! custom )); then
+        case $image in
+            0)
+                # 密码不加引号传给 openssl，只能用这些字符
+                choose_login "$crumb" 0 '^[A-Za-z0-9_@%+=.,:-]{8,}$' "密码至少 8 位，只能用字母、数字和 _@%+=.,:-" || return 0
+                args+=(-pwd "$LOGIN_VALUE")
+                kv 登录方式 "$(login_desc root)"; rows+=("$KV")
+                page "$crumb $G_ARROW SSH 端口"
+                port=$(ask_port "新系统的 SSH 端口")
+                args+=(-port "$port")
+                kv "SSH 端口" "$port"; rows+=("$KV") ;;
+            1)  kv 登录方式 "${YELLOW}用户 root，公开的默认密码 $BOLD$INSTALLNET_DEFAULT_PW$NC$YELLOW，装好后请立刻修改$NC"; rows+=("$KV") ;;
+            2)  kv 登录方式 "${YELLOW}用户 Administrator，公开的默认密码 ${BOLD}Teddysun.com$NC$YELLOW，装好后请立刻修改$NC"; rows+=("$KV") ;;
+            3)  kv 登录方式 "由镜像决定"; rows+=("$KV") ;;
+        esac
+        choose_root_disk "$crumb" || { pause; return; }
+        # 一定要指定硬盘：不指定时，Debian / Kali 遇到 2 块以上硬盘且有 LVM 会清空所有硬盘
+        (( image == 0 )) && args+=(-setdisk "$TARGET_DISK")
+        disk_rows "$TARGET_DISK"; rows+=("${DISK_ROWS[@]}")
+    elif ! has_arg -setdisk "${args[@]}" && (( $(lsblk -dnro TYPE 2>/dev/null | grep -c '^disk$') > 1 )); then
+        kv 硬盘 "$RED${BOLD}没有指定 -setdisk，有多块硬盘时可能全部清空$NC"; rows+=("$KV")
     fi
-    if (( ! help )); then
-        dd_confirm "bash reinstall.sh $(mask_args "${args[@]}")" || { pause; return; }
-    fi
-    path=$(fetch_remote reinstall.sh "$REINSTALL_URL" "$REINSTALL_URL_CN") || { pause; return; }
-    run_remote "$path" "${args[@]}"
+    kv 内存 "$mem MB"; rows+=("$KV")
+
+    dd_confirm "$crumb" "bash InstallNET.sh $(mask_args "${args[@]}")" "${rows[@]}" || { pause; return; }
+    path=$(fetch_remote InstallNET.sh "$INSTALLNET_URL") || { pause; return; }
+    log="$WORK_DIR/installnet.log"
+    RUN_LOG=$log run_remote "$path" "${args[@]}"
     rc=$?
-    case $rc in
-        0)
-            if (( ! help )); then
-                menu_reset
-                MENU_HEADER=(" $GREEN$G_OK reinstall.sh 已准备好，重启后开始重装$NC")
-                menu_item 1 "现在重启，开始重装"
-                menu_item 2 "取消这次重装"     "info|执行 reinstall.sh reset"
-                menu_item 0 "稍后自己执行 reboot"
-                menu_run "$crumb" 0
-                case $MENU_CHOICE in
-                    1) page "$crumb"; reboot_now ;;
-                    2) page "$crumb"; run_remote "$path" reset && ok "已取消，重启后仍是原系统" ;;
-                    *) page "$crumb"
-                       info " 稍后执行 reboot 即可开始重装。想取消时运行："
-                       info "   curl -fsSL $REINSTALL_URL -o reinstall.sh && bash reinstall.sh reset" ;;
-                esac
-            fi ;;
-        130) warn "已中断（Ctrl-C）" ;;
-        *)   warn "reinstall.sh 退出码 $rc，没有准备好重装，请查看上面的输出" ;;
-    esac
-    pause
+    # InstallNET 成功和失败都返回 1，只能看最后有没有 [Finish]
+    if grep -q 'Finish.*reboot' "$log" 2>/dev/null; then
+        dd_ready "$crumb" "$log" installnet
+    elif (( rc == 130 )); then
+        warn "已中断（Ctrl-C）。重启前请确认 GRUB 没有被改动：grep 'Install OS' /boot/grub/grub.cfg"
+        pause
+    else
+        warn "InstallNET 没有准备好重装，请查看上面的输出。"
+        pause
+    fi
+}
+
+# installnet_cancel：撤销 InstallNET 写进 GRUB 的安装启动项（用 update-grub 的 Debian / Ubuntu）
+installnet_cancel() {
+    local cfg=/boot/grub/grub.cfg f
+    if ! command -v update-grub >/dev/null 2>&1 || ! grep -q 'Install OS \[' "$cfg" 2>/dev/null; then
+        warn "无法自动撤销（没有 update-grub，或 $cfg 里找不到安装启动项）。请手动重新生成 GRUB 配置后再重启。"
+        return 1
+    fi
+    chmod u+w "$cfg"    # 它把 grub.cfg 设成了只读
+    # 它把 grubenv 里的 saved_entry 注释掉了，改回来
+    [[ -f /boot/grub/grubenv ]] && sed -i 's/^#saved_entry/saved_entry/' /boot/grub/grubenv
+    step "重新生成 GRUB 配置 ..."
+    update-grub >/dev/null 2>&1 || { warn "update-grub 失败，请手动检查 $cfg"; return 1; }
+    if grep -q 'Install OS \[' "$cfg"; then
+        warn "$cfg 里仍有安装启动项，请手动检查。"
+        return 1
+    fi
+    # 它放进来的安装器（Debian 自己的内核是 /boot/vmlinuz-版本号，不受影响）
+    for f in /boot/vmlinuz /boot/initrd.img; do
+        [[ -f $f && ! -L $f ]] && rm -f -- "$f"
+    done
+    ok "已撤销，重启后仍是原系统。"
+}
+
+# dd_ready <位置> <日志> <reinstall|installnet> [脚本路径]：准备好之后，选择现在重启、取消还是稍后
+dd_ready() {
+    local crumb=$1 log=$2 kind=$3 path=${4:-}
+    while true; do
+        menu_reset
+        MENU_HEADER=(" $GREEN$G_OK 已准备好，重启后开始重装。重启前都可以取消。$NC")
+        [[ $LOGIN_KIND == random ]] && MENU_HEADER+=(" $YELLOW$G_WARN 新系统密码 $BOLD$LOGIN_VALUE$NC$YELLOW  请现在记下来，重装后只能用它登录。$NC")
+        menu_item 1 "现在重启，开始重装" "danger|系统盘会被清空"
+        menu_item 2 "取消这次重装"       "info|重启后仍是原系统"
+        menu_item 3 "查看刚才的输出"     "info|确认无误再重启"
+        menu_item 0 "稍后自己执行 reboot"
+        menu_run "$crumb" 0 3
+        case $MENU_CHOICE in
+            1) page "$crumb"; reboot_now; return ;;
+            2) page "$crumb $G_ARROW 取消"
+               if [[ $kind == reinstall ]]; then
+                   run_remote "$path" reset && ok "已取消，重启后仍是原系统。"
+               else
+                   installnet_cancel
+               fi
+               pause; return ;;
+            3) clear_screen; cat -- "$log"; pause ;;
+            *) page "$crumb"
+               info " 稍后执行 reboot 即可开始重装。"
+               [[ $kind == reinstall ]] && info " 想取消时运行：curl -fsSL $REINSTALL_URL -o reinstall.sh && bash reinstall.sh reset"
+               [[ $kind == installnet ]] && info " 想取消时执行：update-grub，再删除 /boot/vmlinuz 和 /boot/initrd.img 这两个文件。"
+               pause; return ;;
+        esac
+    done
 }
 
 # build.sh 在生成整合版时，会把所有子脚本的内容插到下面这一行（在线版里这一行什么都不做）
-# ---- 以下为内置子脚本（共 16 个） ----
+# ---- 以下为内置子脚本（共 17 个） ----
 payload_Debian_clear_sh() {
 cat <<'__LT_PAYLOAD_END__'
 #!/usr/bin/env bash
@@ -1464,6 +1780,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -1472,11 +1802,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -1484,13 +1817,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -1613,15 +1965,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -1668,6 +2024,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -1705,7 +2062,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -1831,9 +2192,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -2342,7 +2705,8 @@ choose_items_plain() {
     while true; do
         show_menu
         printf '\n %s输入编号切换选中（可输入多个，如 "5 8"），a 全选，n 全不选，回车下一步，q 退出%s\n' "$DIM" "$NC"
-        read -r -p ' > ' input </dev/tty || input=q
+        read_tty ' > ' || READ_LINE=q
+        input=$READ_LINE
         case "$input" in
             '')
                 count_on
@@ -2577,6 +2941,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -2585,11 +2963,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -2597,13 +2978,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -2726,15 +3126,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -2781,6 +3185,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -2818,7 +3223,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -2944,9 +3353,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -3406,45 +3817,49 @@ main "$@"
 __LT_PAYLOAD_END__
 }
 
-payload_Debian_docker_sh() {
+payload_Debian_cve_2026_99288_sh() {
 cat <<'__LT_PAYLOAD_END__'
 #!/usr/bin/env bash
 #
-# Docker + Docker Compose 一键安装（Debian 12 / 13，也支持 Ubuntu）
+# CVE-2026-99288（NoisyTCP）检测与修复（Debian 12 / 13，也能判断 XanMod 等上游版本号的内核）
+#
+# 漏洞：Linux 内核 TCP established 无锁查找的竞态（inet: reject unhashed sockets during established
+# lookups）。查找拿到旧 socket 的地址后，另一个 CPU 释放它，又在同一地址分配出同元组的 SYN cookie
+# request；旧查找拿到新对象的引用并通过复查，随后解引用 NULL listener，内核 panic。
+# 远程未认证可触发：只要在监听 TCP 端口（Nginx、Apache、SSH 默认配置都算），并且网卡有多个接收队列
+# 或开启了 RPS。已证实的后果是整台主机宕机（容器共用内核，一起宕）。影响 4.4 以来的内核。
 #
 # 用法：
-#   sudo bash docker.sh                                  交互式菜单
-#   sudo bash docker.sh --install                        按默认选项直接安装 / 升级（官方源）
-#   sudo DOCKER_MIRROR=aliyun bash docker.sh --install   用阿里云镜像安装（也可以是 tuna）
-#   sudo bash docker.sh --uninstall                      卸载
+#   sudo bash cve-2026-99288.sh           交互式菜单
+#   sudo bash cve-2026-99288.sh --check   只检测。返回码：0 不受影响  1 受影响
+#                                          2 已装好修复版内核、等待重启  3 无法判断
+#   sudo bash cve-2026-99288.sh --fix     不提问，升级内核（不会自动重启）
 #
-# 做法与 Docker 官方文档一致：添加 Docker 的 apt 源，安装
-#   docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-# Docker Compose 是 v2 插件，命令是 docker compose（中间是空格）。
-# 可以顺带装一个 docker-compose 兼容命令，转调 docker compose，方便还在用旧命令的脚本。
+# 修复：升级到修复版内核并重启。
+# 不能马上重启时，可以先用漏洞公告给出的两种临时缓解之一：
+#   关闭 SYN cookie   挡住已公开的触发路径，SYN flood 防护会变弱；按网络命名空间生效
+#   单接收队列        网卡只留 1 个接收队列并关掉 RPS / RFS，竞态无从发生；流量大的机器会损失吞吐
 #
-# 与 get.docker.com 一键脚本的不同：
-#   * 安装前列出与 Docker 冲突的系统包（docker.io、podman-docker 等），确认后才卸载
-#   * 先确认 Docker 软件源里有当前系统代号；没有时（比如很新的 Debian）询问是否改用 bookworm 的包
-#   * 可选国内镜像源（阿里云、清华）
-#   * 可选配置容器日志轮转：默认的 json-file 日志不限大小，跑久了会把磁盘写满
-#   * 把用户加入 docker 组之前提醒：docker 组等同于 root 权限
+# 修复版本来源：
+#   https://www.cve.org/CVERecord?id=CVE-2026-99288
+#   https://security-tracker.debian.org/tracker/CVE-2026-99288（DSA-6628-1、DLA-4906-1）
+#   https://github.com/V4bel/NoisyTCP
 
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-KEYRING="/etc/apt/keyrings/docker.asc"
-SOURCE_LIST="/etc/apt/sources.list.d/docker.list"
-DAEMON_JSON="/etc/docker/daemon.json"
-COMPOSE_SHIM="/usr/local/bin/docker-compose"
-SHIM_MARK="由 Linux-tools docker.sh 生成"
-PACKAGES=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
-EXTRA_PACKAGES=(docker-ce-rootless-extras)
-# Docker 官方文档要求先卸载的发行版自带包
-CONFLICTS=(docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc)
+CVE="CVE-2026-99288"
+# 修复补丁的标题。Debian 内核的 changelog 里会写 CVE 编号或这个标题
+FIX_SUBJECT="reject unhashed sockets during established lookups"
+STATE_DIR="/etc/linux-tools"
+SYSCTL_FILE="/etc/sysctl.d/99-linux-tools-cve-2026-99288.conf"
+RXQ_STATE="$STATE_DIR/cve-2026-99288-rxq.state"
+RXQ_SCRIPT="$STATE_DIR/cve-2026-99288-rxq.sh"
+UNIT_NAME="lt-cve-2026-99288-rxq.service"
+UNIT_FILE="/etc/systemd/system/$UNIT_NAME"
 
-MIRROR=${DOCKER_MIRROR:-official}
-ASSUME_YES=0
+# 上游各稳定分支的修复版本（补丁号）；7.4 起主线已包含修复。表里没有的分支（5.10 ~ 6.6、7.2 等）上游还没有修复版
+declare -A UPSTREAM_FIX=([6.12]=117 [6.18]=63 [7.3]=4)
 
 # >>> lib/ui.sh >>>
 # 终端外观与提问（由 build.sh 从 lib/ui.sh 同步到各脚本，要修改请改 lib/ui.sh 再运行 bash build.sh）。
@@ -3498,6 +3913,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -3506,11 +3935,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -3518,13 +3950,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -3647,15 +4098,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -3702,6 +4157,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -3739,7 +4195,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -3865,9 +4325,1207 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
+        [[ -z $reply ]] && continue
+        [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
+        if menu_find "$reply"; then
+            MENU_CHOICE=$reply
+            return
+        fi
+        warn "没有编号：$reply"
+        sleep 1
+    done
+}
+# <<< lib/menu.sh <<<
+
+usage() {
+    cat <<EOF
+用法: sudo bash ${0##*/} [选项]
+
+  （不带参数）   打开交互式菜单
+  --check        只检测。返回码 0 不受影响，1 受影响，2 等待重启，3 无法判断
+  --fix          不提问，升级内核（不会自动重启）
+  -h, --help     显示本帮助
+EOF
+}
+
+# --fix 模式不提问，取默认值（ask_yn 会读这个变量）
+ASSUME_YES=0
+
+# 新装的 VPS 上 unattended-upgrades 经常持有 dpkg 锁，最多等 120 秒
+apt_get() { apt-get -o DPkg::Lock::Timeout=120 "$@"; }
+
+# -----------------------------------------------------------------------------
+# 版本判断
+# -----------------------------------------------------------------------------
+# upstream_status <上游版本，如 6.12.50>：fixed / affected / nofix / unaffected / unknown
+upstream_status() {
+    local maj min pat fix
+    [[ $1 =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]] || { echo unknown; return; }
+    maj=$((10#${BASH_REMATCH[1]})); min=$((10#${BASH_REMATCH[2]})); pat=$((10#${BASH_REMATCH[4]:-0}))
+    if (( maj < 4 || (maj == 4 && min < 4) )); then echo unaffected; return; fi
+    if (( maj > 7 || (maj == 7 && min >= 4) )); then echo fixed; return; fi
+    fix=${UPSTREAM_FIX[$maj.$min]:-}
+    [[ -n $fix ]] || { echo nofix; return; }
+    if (( pat >= fix )); then echo fixed; else echo affected; fi
+}
+
+# debian_status <Debian 内核包版本，如 6.1.176-1>：按 Debian 安全公告的修复版本判断
+debian_status() {
+    local v=$1 fix=''
+    case $v in
+        6.1.*)                     fix=6.1.192-1 ;;    # Debian 自己移植的补丁，上游 6.1 分支还没有
+        6.12.*~deb12*|6.12.*~bpo*) ;;                  # bookworm 的 linux-6.12、backports 没有单独公告，按上游版本判断
+        6.12.*)                    fix=6.12.117-1 ;;
+        7.3.*)                     fix=7.3.4-1 ;;
+    esac
+    if [[ -n $fix ]]; then
+        if dpkg --compare-versions "$v" ge "$fix"; then echo fixed; else echo affected; fi
+        return
+    fi
+    upstream_status "$v"
+}
+
+# changelog_fixed <包名>：包的 changelog 里写了这个修复就返回 0。
+# 只用来确认「已修复」：没写不代表没修，还要按版本号判断
+changelog_fixed() {
+    local f
+    for f in "/usr/share/doc/$1/changelog.gz" "/usr/share/doc/$1/changelog.Debian.gz"; do
+        [[ -r $f ]] || continue
+        zgrep -qF -e "$CVE" -e "$FIX_SUBJECT" "$f" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# pkg_status <包名> <版本>：已安装的内核包
+pkg_status() {
+    local name=$1 ver=$2
+    changelog_fixed "$name" && { echo fixed; return; }
+    # Ubuntu 会把补丁移植到旧版本号上，不能按版本号判断
+    [[ $OS_ID == ubuntu ]] && { echo unknown; return; }
+    if [[ $name != *xanmod* && $ver =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-[0-9] ]]; then
+        debian_status "$ver"
+    else
+        # XanMod、自编译内核：包名里带的就是上游版本号
+        upstream_status "${name#linux-image-}"
+    fi
+}
+
+# status_badge <结论> [最大宽度]：彩色结论放进 BADGE
+status_badge() {
+    case $1 in
+        fixed)      badge "on|已修复" "${2:-}" ;;
+        unaffected) badge "on|不受影响" "${2:-}" ;;
+        affected)   badge "danger|受影响" "${2:-}" ;;
+        nofix)      badge "danger|受影响（上游这个分支还没有修复版，需要 6.12 / 6.18 / 7.3 及以上）" "${2:-}" ;;
+        *)          badge "warn|无法判断" "${2:-}" ;;
+    esac
+}
+
+# -----------------------------------------------------------------------------
+# 环境信息
+# -----------------------------------------------------------------------------
+detect_env() {
+    OS_ID=''; OS_CODENAME=''
+    if [[ -r /etc/os-release ]]; then
+        IFS='|' read -r OS_ID OS_CODENAME < <(
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            printf '%s|%s\n' "${ID:-}" "${VERSION_CODENAME:-}"
+        )
+    fi
+    CONTAINER=$(systemd-detect-virt --container 2>/dev/null) || CONTAINER=''
+    [[ -z $CONTAINER && -f /proc/user_beancounters ]] && CONTAINER=openvz
+    KREL=$(uname -r)
+    ARCH=$(uname -m)
+}
+
+# 正在运行的内核：RUN_VER 是用来判断的版本号，RUN_STATUS 是结论，RUN_BY_LOG=1 表示由 changelog 确认
+eval_running() {
+    RUN_VER=''
+    RUN_STATUS=unknown
+    RUN_BY_LOG=0
+    if changelog_fixed "linux-image-$KREL"; then
+        RUN_STATUS=fixed; RUN_BY_LOG=1
+        return
+    fi
+    if [[ $OS_ID == ubuntu ]]; then
+        return      # Ubuntu 会把补丁移植到旧版本号上，不能按上游版本判断
+    fi
+    if [[ $(uname -v) =~ Debian\ ([0-9][^[:space:]]*) ]]; then
+        RUN_VER=${BASH_REMATCH[1]}
+        RUN_STATUS=$(debian_status "$RUN_VER")
+    elif [[ $KREL =~ ^[0-9]+\.[0-9]+\.0-[0-9]+- ]]; then
+        return      # Debian 风格的 ABI 名（6.1.0-41-amd64）看不出真实版本
+    else
+        RUN_VER=$KREL
+        RUN_STATUS=$(upstream_status "$RUN_VER")
+    fi
+}
+
+# 已安装的内核包：KPKGS 里每项是 "包名<TAB>版本<TAB>结论"；FIXED_INSTALLED=1 表示装了修复版
+eval_installed() {
+    local name ver st
+    KPKGS=()
+    FIXED_INSTALLED=0
+    while IFS=$'\t' read -r name ver; do
+        [[ -n $name ]] || continue
+        st=$(pkg_status "$name" "$ver")
+        KPKGS+=("$name"$'\t'"$ver"$'\t'"$st")
+        [[ $st == fixed ]] && FIXED_INSTALLED=1
+    done < <(dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\n' 'linux-image-[0-9]*' 2>/dev/null |
+             awk -F'\t' '$1 ~ /^ii/ && $2 !~ /-dbg$/ { print $2 "\t" $3 }')
+}
+
+# 真实网卡（含虚拟机的 virtio 等），跳过 lo、网桥、veth、隧道这些没有底层设备的接口
+nic_list() {
+    local d
+    for d in /sys/class/net/*; do
+        [[ -e $d/device ]] && printf '%s\n' "${d##*/}"
+    done
+}
+
+# rx_count <网卡>：当前的接收队列数放进 RXN；rps_on <网卡>：有队列开启了 RPS 时返回 0
+rx_count() {
+    local q
+    RXN=0
+    for q in /sys/class/net/"$1"/queues/rx-*; do
+        [[ -d $q ]] && (( RXN++ ))
+    done
+    return 0
+}
+rps_on() {
+    local f
+    for f in /sys/class/net/"$1"/queues/rx-*/rps_cpus; do
+        [[ -r $f && $(<"$f") == *[1-9a-fA-F]* ]] && return 0
+    done
+    return 1
+}
+
+# 触发条件：要有两个 CPU 同时处理收包。EXPOSE 是 yes / no / unknown，EXPOSE_WHY 是原因
+eval_exposure() {
+    local nic hits=() nics=() s
+    EXPOSE=unknown; EXPOSE_WHY=''
+    if (( $(nproc 2>/dev/null || echo 1) < 2 )); then
+        EXPOSE=no; EXPOSE_WHY="只有 1 个 CPU"
+        return
+    fi
+    while read -r nic; do [[ -n $nic ]] && nics+=("$nic"); done < <(nic_list)
+    if (( ! ${#nics[@]} )); then
+        EXPOSE_WHY="看不到底层网卡（容器、OpenVZ 里无法判断，要在宿主机上看）"
+        return
+    fi
+    for nic in "${nics[@]}"; do
+        rx_count "$nic"
+        if (( RXN > 1 )); then hits+=("$nic $RXN 个接收队列")
+        elif rps_on "$nic"; then hits+=("$nic 开启了 RPS")
+        fi
+    done
+    if (( ${#hits[@]} )); then
+        printf -v s '%s、' "${hits[@]}"
+        EXPOSE=yes; EXPOSE_WHY=${s%、}
+    else
+        EXPOSE=no; EXPOSE_WHY="网卡都是单接收队列，没开 RPS"
+    fi
+}
+
+syncookies_value() { cat /proc/sys/net/ipv4/tcp_syncookies 2>/dev/null; }
+
+# -----------------------------------------------------------------------------
+# 检测
+# -----------------------------------------------------------------------------
+# check_state：检测一遍，结果放进
+#   CHECK_ROWS  状态行（运行内核、结论、触发条件、临时缓解等）
+#   CHECK_LEVEL / CHECK_MSG  最后的结论，级别是 on / warn / danger
+#   CHECK_RC    --check 的返回码 0/1/2/3
+check_state() {
+    local sc note=''
+    eval_running
+    eval_installed
+    eval_exposure
+    CHECK_ROWS=()
+    KV_W=10
+    term_size
+
+    kv 运行内核 "$KREL${RUN_VER:+$DIM（版本 $RUN_VER）$NC}"; CHECK_ROWS+=("$KV")
+    (( RUN_BY_LOG )) && note="$DIM（内核 changelog 里有这个修复）$NC"
+    status_badge "$RUN_STATUS" $(( UI_W - 13 ))
+    kv 检测结论 "$BADGE$note"; CHECK_ROWS+=("$KV")
+    if [[ -n $CONTAINER ]]; then
+        kv 环境 "$YELLOW容器（$CONTAINER）$NC ${DIM}共用宿主机内核，修复要在宿主机上做$NC"; CHECK_ROWS+=("$KV")
+    fi
+    case $EXPOSE in
+        yes) badge "danger|满足：$EXPOSE_WHY" ;;
+        no)  badge "on|不满足：$EXPOSE_WHY" ;;
+        *)   badge "warn|$EXPOSE_WHY" ;;
+    esac
+    kv 触发条件 "$BADGE"; CHECK_ROWS+=("$KV")
+    sc=$(syncookies_value)
+    if [[ $sc == 0 ]]; then
+        if [[ -f $SYSCTL_FILE ]]; then badge "on|已关闭（临时缓解）"; else badge "on|已关闭"; fi
+    else
+        badge "off|开启（${sc:-?}，系统默认）"
+    fi
+    kv "SYN cookie" "$BADGE"; CHECK_ROWS+=("$KV")
+    if [[ -f $RXQ_STATE ]]; then
+        badge "on|已应用（$UNIT_NAME）"
+        kv 单接收队列 "$BADGE"; CHECK_ROWS+=("$KV")
+    fi
+    if [[ $ARCH != x86_64 && $ARCH != i?86 ]]; then
+        badge "warn|$ARCH 这类弱内存序架构还需要第二个补丁 5b5d8f351dd9，目前的修复版内核里还没有"
+        kv 架构 "$BADGE"; CHECK_ROWS+=("$KV")
+    fi
+
+    case $RUN_STATUS in
+        fixed|unaffected)
+            CHECK_LEVEL=on; CHECK_RC=0
+            CHECK_MSG="当前运行的内核不受 $CVE 影响。" ;;
+        affected|nofix)
+            if (( FIXED_INSTALLED )); then
+                CHECK_LEVEL=warn; CHECK_RC=2
+                CHECK_MSG="已经装好修复版内核，但还没重启，现在运行的仍是有漏洞的内核。重启后生效。"
+            elif [[ $EXPOSE == no ]]; then
+                CHECK_LEVEL=warn; CHECK_RC=1
+                CHECK_MSG="当前内核受 $CVE 影响，但本机现在不满足触发条件。网卡设置可能变化，仍建议升级内核并重启。"
+            else
+                CHECK_LEVEL=danger; CHECK_RC=1
+                CHECK_MSG="当前内核受 $CVE 影响，请升级内核并重启；暂时不能重启可以先用临时缓解。"
+            fi ;;
+        *)
+            CHECK_LEVEL=warn; CHECK_RC=3
+            if [[ $OS_ID == ubuntu ]]; then
+                CHECK_MSG="Ubuntu 会把补丁移植到旧版本号上，无法按版本号判断。请查看 https://ubuntu.com/security/$CVE ，或执行 pro fix $CVE。"
+            else
+                CHECK_MSG="无法从内核版本号判断（uname -v：$(uname -v)）。"
+            fi ;;
+    esac
+}
+
+# show_check：打印完整的检测结果，并按 --check 的约定返回 0/1/2/3
+show_check() {
+    local row name ver st mark c
+    check_state
+    title_line "$CVE 检测"
+    term_size; hr "$UI_W"
+    printf '%s\n%s\n' "$TITLE" "$HR"
+    info " ${DIM}NoisyTCP $G_DOT Linux 内核 TCP 查找竞态 $G_DOT 远程未认证可让整台主机宕机$NC"
+    printf '\n'
+    printf '%s\n' "${CHECK_ROWS[@]}"
+
+    if (( ${#KPKGS[@]} )); then
+        section "已安装的内核"
+        for row in "${KPKGS[@]}"; do
+            IFS=$'\t' read -r name ver st <<<"$row"
+            mark=' '
+            [[ $name == "linux-image-$KREL" || $name == "linux-image-$KREL-unsigned" ]] && mark="$CYAN$G_SEL$NC"
+            status_badge "$st" 30
+            printf ' %s %-36s %-22s %s\n' "$mark" "$name" "$ver" "$BADGE"
+        done
+        info "   ${DIM}$G_SEL 正在运行$NC"
+    fi
+
+    hr "$UI_W"
+    printf '\n%s\n' "$HR"
+    case $CHECK_LEVEL in
+        on)     c=$GREEN; mark=$G_OK ;;
+        danger) c=$RED;   mark=$G_ERR ;;
+        *)      c=$YELLOW; mark=$G_WARN ;;
+    esac
+    printf ' %s%s %s%s\n' "$c$BOLD" "$mark" "$CHECK_MSG" "$NC"
+    return "$CHECK_RC"
+}
+
+# -----------------------------------------------------------------------------
+# 升级内核
+# -----------------------------------------------------------------------------
+# 已安装的内核元包（linux-image-amd64、linux-image-cloud-amd64、linux-xanmod-lts-x64v3 等）
+kernel_metas() {
+    dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\n' 'linux-image-*' 'linux-xanmod*' 2>/dev/null |
+        awk -F'\t' '$1 ~ /^ii/ && $2 !~ /^linux-image-[0-9]/ && $2 !~ /-dbg$/ { print $2 }'
+}
+
+has_security_source() {
+    grep -rqsE 'security\.debian\.org|debian-security' /etc/apt/sources.list /etc/apt/sources.list.d/
+}
+
+fix_kernel() {
+    local metas=() m meta arch row
+    if [[ -n $CONTAINER ]]; then
+        warn "当前在容器（$CONTAINER）里，容器用的是宿主机内核，请在宿主机上升级内核。"
+        return 1
+    fi
+    if [[ $OS_ID == ubuntu ]]; then
+        info " Ubuntu 请执行：apt update && apt full-upgrade，然后重启。"
+        return 1
+    fi
+
+    while read -r m; do [[ -n $m ]] && metas+=("$m"); done < <(kernel_metas)
+
+    step "更新软件包列表 ..."
+    apt_get update -qq || { warn "apt update 失败，请检查网络和软件源"; return 1; }
+
+    if (( ${#metas[@]} )); then
+        step "升级内核元包：${metas[*]}"
+        apt_get install -y --only-upgrade "${metas[@]}" || { warn "升级内核失败"; return 1; }
+    else
+        arch=$(dpkg --print-architecture)
+        meta="linux-image-$arch"
+        [[ $KREL == *-cloud-* ]] && meta="linux-image-cloud-$arch"
+        warn "没有安装内核元包，内核不会随 apt upgrade 自动更新。"
+        ask_yn "安装 $meta（以后内核会跟着系统更新）吗？" y || return 1
+        apt_get install -y "$meta" || { warn "安装 $meta 失败"; return 1; }
+    fi
+
+    eval_running
+    eval_installed
+    if [[ $RUN_STATUS == fixed || $RUN_STATUS == unaffected ]]; then
+        ok "当前运行的内核已经不受影响。"
+        return 0
+    fi
+    if (( FIXED_INSTALLED )); then
+        ok "修复版内核已安装，重启后生效。"
+        if ask_yn "现在重启吗？" n; then
+            step "系统将在 5 秒后重启 ..."
+            sleep 5
+            systemctl reboot
+        fi
+        return 0
+    fi
+
+    warn "软件源里还没有修复版内核。"
+    if [[ $OS_ID == debian ]] && ! has_security_source; then
+        warn "没有配置 Debian 安全更新源，修复版内核只在安全源里。在 /etc/apt/sources.list 里加上这一行后重试："
+        info "   deb http://security.debian.org/debian-security ${OS_CODENAME:-<代号>}-security main"
+    fi
+    for row in "${KPKGS[@]}"; do
+        if [[ $row == *~bpo* ]]; then
+            info " 你装的是 backports 内核，backports 目前没有修复版。可以改用安全源里的内核（Debian 12 是 6.1.192-1 及以上，Debian 13 是 6.12.117-1 及以上）。"
+            break
+        fi
+    done
+    if [[ $KREL == *xanmod* ]]; then
+        info " XanMod：请换到带修复的分支，或等 XanMod 发布修复版（需要上游 6.12.117 / 6.18.63 / 7.3.4 及以上）。"
+    fi
+    info " 在此之前可以先用临时缓解（菜单 3 或 4）。"
+    return 1
+}
+
+# -----------------------------------------------------------------------------
+# 临时缓解一：关闭 SYN cookie
+# -----------------------------------------------------------------------------
+# 本机之外的网络命名空间（Docker、LXC 容器等）各取一个进程号，放进 NS_PIDS
+other_netns() {
+    local host pid
+    NS_PIDS=()
+    command -v lsns >/dev/null 2>&1 || return 0
+    host=$(readlink /proc/1/ns/net)
+    while read -r pid; do
+        [[ $pid =~ ^[0-9]+$ ]] || continue
+        [[ $(readlink "/proc/$pid/ns/net" 2>/dev/null) != "$host" ]] && NS_PIDS+=("$pid")
+    done < <(lsns -t net -n -o PID 2>/dev/null)
+}
+
+apply_syncookies() {
+    local orig f others=() pid n=0
+    warn "关闭后，遇到 SYN flood 时内核不再用 SYN cookie 兜底，半连接队列满了就直接丢弃新连接。"
+    info "   ${DIM}它只挡住已公开的触发路径（用 SYN cookie 重建 request socket），漏洞本身还在。$NC"
+    printf '\n'
+    ask_yn "关闭 SYN cookie（net.ipv4.tcp_syncookies = 0）吗？" y || return 1
+
+    # 原值记在文件里，移除时恢复；重复应用时沿用第一次记下的
+    orig=''
+    [[ -f $SYSCTL_FILE ]] && orig=$(sed -n 's/^# 原值: *//p' "$SYSCTL_FILE")
+    [[ -n $orig ]] || orig=$(syncookies_value)
+    if ! sysctl -q -w net.ipv4.tcp_syncookies=0; then
+        warn "设置失败（容器里通常没有权限）。"
+        return 1
+    fi
+    printf '# 由 Linux-tools cve-2026-99288.sh 生成：%s 临时缓解，升级内核并重启后可以在菜单里移除\n# 原值: %s\nnet.ipv4.tcp_syncookies = 0\n' \
+        "$CVE" "${orig:-1}" > "$SYSCTL_FILE"
+    ok "已关闭 SYN cookie，并保存到 $SYSCTL_FILE（开机自动生效）。"
+
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
+        [[ -f $f && $f != "$SYSCTL_FILE" ]] || continue
+        grep -qE '^[[:space:]]*net\.ipv4\.tcp_syncookies[[:space:]]*=[[:space:]]*[1-9]' "$f" && others+=("$f")
+    done
+    if (( ${#others[@]} )); then
+        warn "这些文件也设置了 tcp_syncookies，开机时可能把它改回去，请检查：${others[*]}"
+    fi
+
+    other_netns
+    if (( ${#NS_PIDS[@]} )); then
+        printf '\n'
+        warn "这个设置按网络命名空间生效。本机还有 ${#NS_PIDS[@]} 个其他网络命名空间（Docker、LXC 容器等），它们仍然开着。"
+        if command -v nsenter >/dev/null 2>&1 && ask_yn "现在把它们也设为 0 吗？（容器重启后会恢复）" y; then
+            for pid in "${NS_PIDS[@]}"; do
+                nsenter -t "$pid" -n sysctl -q -w net.ipv4.tcp_syncookies=0 2>/dev/null && n=$(( n + 1 ))
+            done
+            ok "已设置 $n / ${#NS_PIDS[@]} 个命名空间。"
+        fi
+        info "   ${DIM}要一直生效，请写进容器配置，例如 docker run --sysctl net.ipv4.tcp_syncookies=0。$NC"
+    fi
+    info "   ${DIM}临时缓解只是挡住远程触发的条件，彻底修复仍需升级内核并重启。$NC"
+}
+
+remove_syncookies() {
+    local orig
+    orig=$(sed -n 's/^# 原值: *//p' "$SYSCTL_FILE" 2>/dev/null)
+    [[ $orig =~ ^[0-9]+$ ]] || orig=1
+    rm -f -- "$SYSCTL_FILE"
+    sysctl -q -w net.ipv4.tcp_syncookies="$orig" && ok "已恢复 net.ipv4.tcp_syncookies = $orig，并删除 $SYSCTL_FILE"
+    info "   ${DIM}容器里改过的值不会自动恢复，重启容器即可。$NC"
+}
+
+# -----------------------------------------------------------------------------
+# 临时缓解二：单接收队列，关闭 RPS / RFS
+# -----------------------------------------------------------------------------
+# channels <网卡>：ethtool -l 里当前的 RX、Combined 放进 CH_RX、CH_COMBINED（不支持或 n/a 时为空）
+channels() {
+    local out
+    CH_RX=''; CH_COMBINED=''
+    out=$(ethtool -l "$1" 2>/dev/null) || return 1
+    read -r CH_RX CH_COMBINED < <(awk '
+        /^Current hardware settings/ { cur = 1 }
+        cur && /^RX:/       { rx = $2 }
+        cur && /^Combined:/ { co = $2 }
+        END { print (rx ~ /^[0-9]+$/ ? rx : "-"), (co ~ /^[0-9]+$/ ? co : "-") }' <<<"$out")
+    [[ $CH_RX == - ]] && CH_RX=''
+    [[ $CH_COMBINED == - ]] && CH_COMBINED=''
+    return 0
+}
+
+apply_rxq() {
+    local nic q v ethtool_bin state=() plan=() script
+    if [[ -n $CONTAINER ]]; then
+        warn "当前在容器（$CONTAINER）里，网卡队列要在宿主机上改。"
+        return 1
+    fi
+    if [[ -f $RXQ_STATE ]]; then
+        step "已经应用过，重新执行一次 ..."
+        /bin/sh "$RXQ_SCRIPT" && ok "已重新应用。"
+        return
+    fi
+    if ! command -v ethtool >/dev/null 2>&1; then
+        ask_yn "修改接收队列需要 ethtool，现在安装吗？" y || return 1
+        { apt_get update -qq && apt_get install -y ethtool; } || { warn "安装 ethtool 失败"; return 1; }
+    fi
+    ethtool_bin=$(command -v ethtool)
+
+    # 记下原始设置（移除时恢复），同时生成要执行的命令
+    script="#!/bin/sh
+# 由 Linux-tools cve-2026-99288.sh 生成：$CVE 临时缓解。网卡只留 1 个接收队列并关闭 RPS / RFS，
+# 让收包只在一个 CPU 上处理。升级到修复版内核并重启后，可以在菜单里移除（会恢复原来的设置）。
+"
+    while read -r nic; do
+        [[ -n $nic ]] || continue
+        rx_count "$nic"
+        if (( RXN > 1 )); then
+            channels "$nic"
+            if [[ $CH_COMBINED =~ ^[0-9]+$ ]] && (( CH_COMBINED > 1 )); then
+                state+=("ch $nic combined $CH_COMBINED"); plan+=("$nic：$CH_COMBINED 个 combined 队列 $G_ARROW 1")
+                script+="$ethtool_bin -L $nic combined 1 || true"$'\n'
+            elif [[ $CH_RX =~ ^[0-9]+$ ]] && (( CH_RX > 1 )); then
+                state+=("ch $nic rx $CH_RX"); plan+=("$nic：$CH_RX 个 RX 队列 $G_ARROW 1")
+                script+="$ethtool_bin -L $nic rx 1 || true"$'\n'
+            else
+                warn "$nic 有 $RXN 个接收队列，但驱动不支持用 ethtool 修改，跳过。"
+            fi
+        fi
+        for q in /sys/class/net/"$nic"/queues/rx-*; do
+            [[ -d $q ]] || continue
+            v=$(<"$q/rps_cpus")
+            [[ $v == *[1-9a-fA-F]* ]] && state+=("rps $nic ${q##*/} $v") && plan+=("$nic ${q##*/}：关闭 RPS")
+            v=$(cat "$q/rps_flow_cnt" 2>/dev/null)
+            [[ -n $v && $v != 0 ]] && state+=("flow $nic ${q##*/} $v")
+        done
+        script+="for f in /sys/class/net/$nic/queues/rx-*/rps_cpus; do echo 0 > \"\$f\"; done"$'\n'
+        script+="for f in /sys/class/net/$nic/queues/rx-*/rps_flow_cnt; do echo 0 > \"\$f\"; done"$'\n'
+    done < <(nic_list)
+    v=$(cat /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null)
+    if [[ -n $v && $v != 0 ]]; then
+        state+=("sock - - $v"); plan+=("关闭 RFS（rps_sock_flow_entries $v $G_ARROW 0）")
+    fi
+    script+="echo 0 > /proc/sys/net/core/rps_sock_flow_entries"$'\n'
+
+    if (( ! ${#plan[@]} )); then
+        info " 网卡已经是单接收队列，也没开 RPS / RFS，不需要修改。"
+        return 0
+    fi
+    info " 将要修改："
+    for v in "${plan[@]}"; do info "   $G_DOT $v"; done
+    printf '\n'
+    warn "修改队列数时，部分网卡驱动会重置网卡，SSH 可能断开几秒。物理机请先确认有控制台可用。"
+    warn "所有收包都由一个 CPU 处理，流量大的机器会损失吞吐。"
+    ask_yn "继续吗？" n || return 1
+
+    install -d -m 755 "$STATE_DIR"
+    printf '%s\n' "${state[@]}" > "$RXQ_STATE"
+    printf '%s' "$script" > "$RXQ_SCRIPT"
+    chmod 755 "$RXQ_SCRIPT"
+    /bin/sh "$RXQ_SCRIPT"
+
+    # 开机重新应用：ethtool 和 /sys 里的设置重启后都会丢
+    cat > "$UNIT_FILE" <<EOF
+[Unit]
+Description=Linux-tools: $CVE mitigation (single RX queue, RPS/RFS off)
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh $RXQ_SCRIPT
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$UNIT_NAME" >/dev/null 2>&1
+    eval_exposure
+    if [[ $EXPOSE == no ]]; then
+        ok "已改成单接收队列，开机会自动重新应用（$UNIT_NAME）。"
+    else
+        warn "已应用，但仍然满足触发条件：$EXPOSE_WHY"
+    fi
+    info "   ${DIM}临时缓解只是挡住远程触发的条件，彻底修复仍需升级内核并重启。$NC"
+}
+
+remove_rxq() {
+    local kind nic q v
+    systemctl disable "$UNIT_NAME" >/dev/null 2>&1
+    rm -f -- "$UNIT_FILE"
+    systemctl daemon-reload
+    # 先恢复队列数（会重新建出 rx-* 目录），再恢复各队列的 RPS / RFS
+    while read -r kind nic q v; do
+        case $kind in
+            ch)   ethtool -L "$nic" "$q" "$v" 2>/dev/null || warn "恢复 $nic 的 $q 队列数 $v 失败" ;;
+            rps)  echo "$v" > "/sys/class/net/$nic/queues/$q/rps_cpus" 2>/dev/null ;;
+            flow) echo "$v" > "/sys/class/net/$nic/queues/$q/rps_flow_cnt" 2>/dev/null ;;
+            sock) echo "$v" > /proc/sys/net/core/rps_sock_flow_entries ;;
+        esac
+    done < "$RXQ_STATE"
+    rm -f -- "$RXQ_STATE" "$RXQ_SCRIPT"
+    rmdir --ignore-fail-on-non-empty "$STATE_DIR" 2>/dev/null
+    ok "已恢复原来的接收队列和 RPS / RFS 设置。"
+}
+
+remove_mitigation() {
+    local any=0
+    if [[ -f $SYSCTL_FILE ]]; then
+        any=1
+        ask_yn "恢复 SYN cookie 吗？" y && remove_syncookies
+    fi
+    if [[ -f $RXQ_STATE ]]; then
+        any=1
+        ask_yn "恢复原来的接收队列和 RPS / RFS 设置吗？" y && remove_rxq
+    fi
+    (( any )) || info " 没有应用过临时缓解。"
+}
+
+# -----------------------------------------------------------------------------
+# 菜单
+# -----------------------------------------------------------------------------
+menu() {
+    local last='' c mark crumb="内核漏洞 $CVE"
+    while true; do
+        menu_reset
+        check_state
+        MENU_HEADER=("${CHECK_ROWS[@]}")
+        case $CHECK_LEVEL in
+            on)     c=$GREEN; mark=$G_OK ;;
+            danger) c=$RED;   mark=$G_ERR ;;
+            *)      c=$YELLOW; mark=$G_WARN ;;
+        esac
+        fit "$CHECK_MSG" $(( UI_W - 4 ))
+        MENU_HEADER+=(" $c$mark $FIT$NC")
+        # 默认选中最该做的一项
+        if [[ -z $last ]]; then
+            case $CHECK_RC in 1) last=2 ;; *) last=1 ;; esac
+        fi
+
+        menu_item 1 "详细检测结果" "info|列出已安装的每个内核"
+        case $CHECK_RC in
+            0) menu_item 2 "升级内核修复" "off|当前内核不受影响" ;;
+            2) menu_item 2 "升级内核修复" "warn|修复版已装好，重启即可" ;;
+            *) menu_item 2 "升级内核修复" "danger|升级内核元包，需要重启" ;;
+        esac
+        if [[ $(syncookies_value) == 0 ]]; then
+            menu_item 3 "关闭 SYN cookie" "on|已关闭"
+        else
+            menu_item 3 "关闭 SYN cookie" "info|临时缓解 $G_DOT 挡住已公开的触发路径，SYN flood 防护变弱"
+        fi
+        if [[ -f $RXQ_STATE ]]; then
+            menu_item 4 "单接收队列" "on|已应用，可重新应用"
+        elif [[ $EXPOSE == no ]]; then
+            menu_item 4 "单接收队列" "off|不需要：$EXPOSE_WHY"
+        else
+            menu_item 4 "单接收队列" "info|临时缓解 $G_DOT 竞态无从发生，流量大时损失吞吐"
+        fi
+        if [[ -f $SYSCTL_FILE || -f $RXQ_STATE ]]; then
+            menu_item 5 "移除临时缓解" "warn|内核还没修复时不建议"
+        else
+            menu_item 5 "移除临时缓解" "off|没有应用过"
+        fi
+        menu_blank
+        menu_item 0 "$BACK_LABEL"
+        menu_run "$crumb" 0 "$last"
+        last=$MENU_CHOICE
+        case $MENU_CHOICE in
+            1) clear_screen; show_check ;;
+            2) page "$crumb $G_ARROW 升级内核"; fix_kernel ;;
+            3) page "$crumb $G_ARROW 关闭 SYN cookie"; apply_syncookies ;;
+            4) page "$crumb $G_ARROW 单接收队列"; apply_rxq ;;
+            5) page "$crumb $G_ARROW 移除临时缓解"; remove_mitigation ;;
+            *) clear_screen; return 0 ;;
+        esac
+        pause
+    done
+}
+
+main() {
+    local action=''
+    case ${1:-} in
+        --check) action=check ;;
+        --fix)   action=fix ;;
+        -h|--help) usage; exit 0 ;;
+        '') ;;
+        *) usage >&2; die "未知参数：$1" ;;
+    esac
+    detect_env
+    command -v dpkg >/dev/null 2>&1 || die "本脚本只支持 Debian / Ubuntu。"
+
+    case $action in
+        check)
+            show_check
+            exit $? ;;
+        fix)
+            [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
+            ASSUME_YES=1
+            fix_kernel
+            exit $? ;;
+        '')
+            [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
+            (( HAVE_TTY )) || die "需要交互式终端。非交互使用请加 --check 或 --fix。"
+            menu ;;
+    esac
+}
+
+main "$@"
+__LT_PAYLOAD_END__
+}
+
+payload_Debian_docker_sh() {
+cat <<'__LT_PAYLOAD_END__'
+#!/usr/bin/env bash
+#
+# Docker + Docker Compose 一键安装（Debian 12 / 13，也支持 Ubuntu）
+#
+# 用法：
+#   sudo bash docker.sh                                  交互式菜单
+#   sudo bash docker.sh --install                        按默认选项直接安装 / 升级（官方源）
+#   sudo DOCKER_MIRROR=aliyun bash docker.sh --install   用阿里云镜像安装（也可以是 tuna）
+#   sudo bash docker.sh --uninstall                      卸载
+#
+# 做法与 Docker 官方文档一致：添加 Docker 的 apt 源，安装
+#   docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+# Docker Compose 是 v2 插件，命令是 docker compose（中间是空格）。
+# 可以顺带装一个 docker-compose 兼容命令，转调 docker compose，方便还在用旧命令的脚本。
+#
+# 与 get.docker.com 一键脚本的不同：
+#   * 安装前列出与 Docker 冲突的系统包（docker.io、podman-docker 等），确认后才卸载
+#   * 先确认 Docker 软件源里有当前系统代号；没有时（比如很新的 Debian）询问是否改用 bookworm 的包
+#   * 可选国内镜像源（阿里云、清华）
+#   * 可选配置容器日志轮转：默认的 json-file 日志不限大小，跑久了会把磁盘写满
+#   * 把用户加入 docker 组之前提醒：docker 组等同于 root 权限
+
+set -uo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+KEYRING="/etc/apt/keyrings/docker.asc"
+SOURCE_LIST="/etc/apt/sources.list.d/docker.list"
+DAEMON_JSON="/etc/docker/daemon.json"
+COMPOSE_SHIM="/usr/local/bin/docker-compose"
+SHIM_MARK="由 Linux-tools docker.sh 生成"
+PACKAGES=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
+EXTRA_PACKAGES=(docker-ce-rootless-extras)
+# Docker 官方文档要求先卸载的发行版自带包
+CONFLICTS=(docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc)
+
+MIRROR=${DOCKER_MIRROR:-official}
+ASSUME_YES=0
+
+# >>> lib/ui.sh >>>
+# 终端外观与提问（由 build.sh 从 lib/ui.sh 同步到各脚本，要修改请改 lib/ui.sh 再运行 bash build.sh）。
+# 每个脚本都要能单独下载运行，所以各自带一份。
+if [[ -t 1 ]]; then
+    BOLD=$'\033[1m'; DIM=$'\033[2m'; REV=$'\033[7m'; RED=$'\033[31m'; GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'; CYAN=$'\033[36m'; NC=$'\033[0m'
+else
+    BOLD=''; DIM=''; REV=''; RED=''; GREEN=''; YELLOW=''; CYAN=''; NC=''
+fi
+EL=$'\033[K'
+
+# 按 UTF-8 计算中文的显示宽度。当前 locale 不是 UTF-8 时，只给本脚本自己换成 C.UTF-8
+# （不导出，调用的其他程序不受影响）；还不行就退回 ASCII 字符。LT_ASCII=1 强制用 ASCII
+_probe='中'
+if (( ${#_probe} != 1 )) && [[ -z ${LC_ALL:-} ]]; then
+    { LC_ALL=C.UTF-8; } 2>/dev/null
+    export -n LC_ALL
+fi
+UNICODE=0; UTF8=0
+(( ${#_probe} == 1 )) && UTF8=1
+(( UTF8 )) && [[ ${LT_ASCII:-0} != 1 ]] && UNICODE=1
+unset _probe
+
+if (( UNICODE )); then
+    G_HR='─'; G_SEL='▸'; G_ON='●'; G_OFF='○'; G_WARN='▲'; G_OK='✓'; G_ERR='✗'
+    G_BAR='█'; G_BAR0='░'; G_DOT='·'; G_MORE='…'; G_UPDN='↑↓'; G_UP='↑'; G_DOWN='↓'; G_LOGO='◆'; G_ARROW='›'
+else
+    G_HR='-'; G_SEL='>'; G_ON='*'; G_OFF='o'; G_WARN='!'; G_OK='+'; G_ERR='x'
+    G_BAR='#'; G_BAR0='.'; G_DOT='|'; G_MORE='..'; G_UPDN='Up/Down'; G_UP='^'; G_DOWN='v'; G_LOGO='#'; G_ARROW='>'
+fi
+
+info() { printf '%s\n' "$*"; }
+ok()   { printf ' %s%s%s %s\n' "$GREEN" "$G_OK" "$NC" "$*"; }
+warn() { printf ' %s%s %s%s\n' "$YELLOW" "$G_WARN" "$*" "$NC" >&2; }
+die()  { printf ' %s%s %s%s\n' "$RED" "$G_ERR" "$*" "$NC" >&2; exit 1; }
+# step <文字>：一个处理步骤开始，如「正在下载 ...」
+step() { printf ' %s%s%s %s\n' "$CYAN" "$G_SEL" "$NC" "$*"; }
+
+# 一律从 /dev/tty 读，用 curl ... | bash 运行时也能正常提问
+HAVE_TTY=0
+{ : </dev/tty; } 2>/dev/null && HAVE_TTY=1
+
+# 方向键菜单需要真正的终端；否则（或设置了 LT_PLAIN=1）改为输入编号
+TUI=0
+if (( HAVE_TTY )) && [[ -t 1 && ${TERM:-dumb} != dumb && ${LT_PLAIN:-0} != 1 ]]; then
+    TUI=1
+fi
+
+# 从总控菜单 menu.sh 打开时，菜单里的「退出」实际是回到总控菜单
+BACK_LABEL='退出'
+[[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
+
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
+# ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
+ask_yn() {
+    local prompt=$1 def=$2 hint='y/N' reply=''
+    [[ $def == y ]] && hint='Y/n'
+    if (( ${ASSUME_YES:-0} )); then
+        [[ $def == y ]]
+        return
+    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
+    reply=${reply:-$def}
+    [[ $reply =~ ^([Yy]|是) ]]
+}
+
+# ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
+ask_value() {
+    local prompt=$1 def=$2 re=$3 reply='' shown=''
+    [[ -n $def ]] && shown=" $DIM[$def]$NC"
+    while true; do
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
+        if [[ $reply =~ $re ]]; then
+            printf '%s' "$reply"
+            return
+        fi
+        printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+pause() { printf '\n'; read -r -p " ${DIM}按回车返回...${NC}" _ </dev/tty || true; }
+
+clear_screen() { [[ -t 1 ]] && printf '\033[H\033[2J'; return 0; }
+
+# ---- 排版：中文按 2 列计算宽度，结果放进全局变量，避免反复开子进程 ----
+# text_width <文本>：显示宽度放进 WIDTH。文本里不能带颜色代码
+text_width() {
+    local s=$1 i cp
+    WIDTH=${#s}
+    (( UTF8 )) || return 0
+    [[ $s == *[![:ascii:]]* ]] || return 0
+    for (( i = 0; i < ${#s}; i++ )); do
+        printf -v cp '%d' "'${s:i:1}"
+        if (( (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f) ||
+              (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+              (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60) ||
+              (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) ||
+              (cp >= 0x20000 && cp <= 0x3fffd) )); then
+            (( WIDTH++ ))
+        fi
+    done
+}
+
+# fit <文本> <最大宽度>：超出时截断并加省略号，结果放进 FIT，宽度放进 WIDTH
+fit() {
+    local s=$1 max=$2 i c out='' w=0 mw=${#G_MORE}
+    text_width "$s"
+    (( WIDTH <= max )) && { FIT=$s; return; }
+    if (( max <= mw )); then FIT=''; WIDTH=0; return; fi
+    for (( i = 0; i < ${#s}; i++ )); do
+        c=${s:i:1}
+        text_width "$c"
+        (( w + WIDTH + mw > max )) && break
+        out+=$c
+        (( w += WIDTH ))
+    done
+    FIT=$out$G_MORE
+    WIDTH=$(( w + mw ))
+}
+
+# pad <宽度>：空格放进 PAD
+pad() { local n=$1; (( n < 0 )) && n=0; printf -v PAD '%*s' "$n" ''; }
+
+# hr <宽度>：一条暗色横线放进 HR
+hr() { local n=$1; (( n < 0 )) && n=0; printf -v HR '%*s' "$n" ''; HR="$DIM${HR// /$G_HR}$NC"; }
+
+# 状态统一写成 "级别|文字"。级别：on 正常、warn 注意、danger 危险、off 未安装、info 说明
+# badge <状态> [最大宽度]：彩色状态放进 BADGE
+badge() {
+    local level text max=${2:-200} g c
+    BADGE=''
+    [[ -n $1 ]] || return 0
+    if [[ $1 == *'|'* ]]; then level=${1%%|*}; text=${1#*|}; else level=info; text=$1; fi
+    case $level in
+        on)     g=$G_ON;   c=$GREEN ;;
+        warn)   g=$G_WARN; c=$YELLOW ;;
+        danger) g=$G_WARN; c=$RED ;;
+        off)    g=$G_OFF;  c=$DIM ;;
+        *)      g=' ';     c=$DIM ;;
+    esac
+    (( max > 2 )) || return 0
+    fit "$text" $(( max - 2 ))
+    BADGE="$c$g $FIT$NC"
+}
+
+# 终端大小放进 TERM_ROWS / TERM_COLS；内容宽度 UI_W 最多 78 列
+term_size() {
+    local r='' c=''
+    read -r r c < <(stty size </dev/tty 2>/dev/null)
+    [[ $r =~ ^[0-9]+$ ]] && (( r >= 10 )) || r=24
+    [[ $c =~ ^[0-9]+$ ]] && (( c >= 40 )) || c=80
+    TERM_ROWS=$r; TERM_COLS=$c
+    UI_W=$(( c - 1 )); (( UI_W > 78 )) && UI_W=78
+    TITLE_W=$(( UI_W - 38 )); (( TITLE_W > 24 )) && TITLE_W=24; (( TITLE_W < 14 )) && TITLE_W=14
+    return 0
+}
+
+# 页面顶部一行：◆ Linux-tools › 位置，放进 TITLE
+title_line() {
+    TITLE=" $CYAN$G_LOGO$NC ${BOLD}Linux-tools$NC"
+    if [[ -n $1 ]]; then
+        TITLE+=" $DIM$G_ARROW$NC $BOLD$1$NC"
+    else
+        TITLE+=" ${DIM}工具箱 $G_DOT Debian 12 / 13$NC"
+    fi
+}
+
+# page <位置>：清屏，画出页面标题，用在每个功能开始时
+page() {
+    clear_screen
+    term_size
+    title_line "$1"
+    hr "$UI_W"
+    printf '%s\n%s\n\n' "$TITLE" "$HR"
+}
+
+# section <标题>：页面里的小标题，后面跟一条横线
+section() {
+    term_size
+    text_width "$1"
+    hr $(( UI_W - WIDTH - 2 ))
+    printf '\n %s%s%s %s\n' "$BOLD" "$1" "$NC" "$HR"
+}
+
+# kv <标签> <内容> [标签宽度]：一行 " 标签  内容"，标签暗色、按宽度对齐（内容可以带颜色），
+# 结果放进 KV；标签宽度默认 KV_W（8 列，即 4 个汉字）
+kv() {
+    text_width "$1"
+    pad $(( ${3:-${KV_W:-8}} - WIDTH ))
+    KV=" $DIM$1$NC$PAD  $2"
+}
+# <<< lib/ui.sh <<<
+
+# >>> lib/menu.sh >>>
+# 方向键菜单（由 build.sh 从 lib/menu.sh 同步到各脚本，要修改请改 lib/menu.sh 再运行 bash build.sh）。
+#   menu_reset，然后用 menu_group / menu_item 添加条目，MENU_HEADER 放标题下的说明行，
+#   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
+#   MENU_HINT 可以换掉底部的按键提示
+#   位置为空表示主菜单：Esc 不退出，按 q 才退出
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
+# menu_group <组名> [说明]：组之间自动空一行
+menu_group() {
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
+}
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
+
+# menu_line <索引> <是否选中>：一行菜单放进 LINE
+menu_line() {
+    local i=$1 sel=$2 num title w
+    case ${M_KIND[i]} in
+        B) LINE=''; return ;;
+        H)
+            text_width "${M_TITLE[i]}"; w=$(( WIDTH + 1 ))
+            LINE=" $BOLD${M_TITLE[i]}$NC"
+            if [[ -n ${M_STATUS[i]} ]]; then
+                fit "${M_STATUS[i]}" $(( UI_W - w - 6 ))
+                LINE+=" $DIM$FIT$NC"; (( w += WIDTH + 1 ))
+            fi
+            hr $(( UI_W - w - 1 ))
+            LINE+=" $HR"
+            return ;;
+    esac
+    fit "${M_TITLE[i]}" "$TITLE_W"; title=$FIT
+    pad $(( TITLE_W - WIDTH ))
+    printf -v num '%2s' "${M_KEY[i]}"
+    badge "${M_STATUS[i]}" $(( UI_W - TITLE_W - 11 ))
+    if (( sel )); then
+        LINE=" $CYAN$G_SEL$NC $REV$BOLD $num  $title$PAD $NC  $BADGE"
+    else
+        LINE="    $CYAN$num$NC  $title$PAD   $BADGE"
+    fi
+}
+
+# menu_find <编号>：找到对应条目的索引放进 FOUND，找不到返回 1
+menu_find() {
+    local i
+    for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
+        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$1" ]] && { FOUND=$i; return 0; }
+    done
+    return 1
+}
+
+# menu_draw <位置> <选中索引> <已输入的编号> <提示消息>：原地重画整屏（不清屏，避免闪烁）
+menu_draw() {
+    local crumb=$1 sel=$2 buf=$3 msg=$4 out i n=${#M_KIND[@]} hdr=${#MENU_HEADER[@]} h fixed end hint rule room
+    term_size
+    # 至少留 6 行给菜单；屏幕不够时说明行只显示前面几行
+    room=$(( TERM_ROWS - 4 - 6 - 1 ))
+    (( hdr > room )) && hdr=$room
+    (( hdr < 0 )) && hdr=0
+    fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
+    (( hdr )) && fixed=$(( fixed + hdr + 1 ))
+    h=$(( TERM_ROWS - fixed ))
+    (( h > n )) && h=$n
+
+    # 滚动：选中项必须可见；它上面紧挨着的组标题尽量一起显示
+    (( sel < MENU_TOP )) && MENU_TOP=$sel
+    while (( MENU_TOP > 0 && sel - MENU_TOP + 1 < h )) && [[ ${M_KIND[MENU_TOP - 1]} != I ]]; do
+        (( MENU_TOP-- ))
+    done
+    (( sel >= MENU_TOP + h )) && MENU_TOP=$(( sel - h + 1 ))
+    (( MENU_TOP > n - h )) && MENU_TOP=$(( n - h ))
+    (( MENU_TOP < 0 )) && MENU_TOP=0
+    end=$(( MENU_TOP + h ))
+
+    title_line "$crumb"
+    hr "$UI_W"; rule=$HR
+    out=$'\033[H'"$TITLE$EL"$'\n'"$rule$EL"$'\n'
+    if (( hdr )); then
+        for (( i = 0; i < hdr; i++ )); do out+="${MENU_HEADER[i]}$EL"$'\n'; done
+        out+="$rule$EL"$'\n'
+    fi
+    for (( i = MENU_TOP; i < end; i++ )); do
+        menu_line "$i" $(( i == sel ))
+        out+="$LINE$EL"$'\n'
+    done
+
+    # 底部横线上标出上下是否还有内容
+    if (( MENU_TOP > 0 || end < n )); then
+        hint=" "
+        (( MENU_TOP > 0 )) && hint+="$G_UP 上面还有 "
+        (( end < n )) && hint+="$G_DOWN 下面还有 "
+        text_width "$hint"
+        hr $(( UI_W - WIDTH ))
+        out+="$HR$DIM$hint$NC$EL"$'\n'
+    else
+        out+="$rule$EL"$'\n'
+    fi
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
+    if [[ -n $msg ]]; then
+        out+=" $RED$G_ERR $msg$NC"
+    elif [[ -n $buf ]]; then
+        out+=" 编号 $BOLD$CYAN$buf$NC${DIM}_   Enter 确认 $G_DOT 退格删除$NC"
+    elif [[ -n ${MENU_HINT:-} ]]; then
+        out+=" $DIM$MENU_HINT$NC"
+    elif [[ -z $crumb ]]; then
+        out+=" $DIM$G_UPDN 选择 $G_DOT Enter 执行 $G_DOT 输入编号直达 $G_DOT q 退出$NC"
+    else
+        out+=" $DIM$G_UPDN 选择 $G_DOT Enter 确认 $G_DOT Esc 返回$NC"
+    fi
+    printf '%s%s\033[J' "$out" "$EL"
+}
+
+# read_key：读一个按键放进 KEY：up down home end pgup pgdn enter esc bs space q 字母 数字 或 none
+read_key() {
+    local k='' c='' seq=''
+    IFS= read -rsn1 k </dev/tty || return 1
+    case $k in
+        $'\e')
+            if ! IFS= read -rsn1 -t 0.05 c </dev/tty; then KEY=esc; return 0; fi
+            if [[ $c == '[' || $c == O ]]; then
+                while IFS= read -rsn1 -t 0.05 c </dev/tty; do
+                    seq+=$c
+                    [[ $c == [A-Za-z~] ]] && break
+                done
+            fi
+            case $seq in
+                A) KEY=up ;;  B) KEY=down ;;  D) KEY=esc ;;
+                H|1~|7~) KEY=home ;;  F|4~|8~) KEY=end ;;
+                5~) KEY=pgup ;;  6~) KEY=pgdn ;;
+                *) KEY=none ;;
+            esac ;;
+        '') KEY=enter ;;
+        ' ') KEY=space ;;
+        $'\x7f'|$'\b') KEY=bs ;;
+        k|K) KEY=up ;;
+        j|J) KEY=down ;;
+        q|Q) KEY=q ;;
+        [0-9]) KEY=$k ;;
+        [a-zA-Z]) KEY=${k,} ;;
+        *) KEY=none ;;
+    esac
+}
+
+# menu_move <起点> <步数>：从起点往上（负数）或往下跳过非条目行，结果放进 MOVED，到头时循环
+menu_move() {
+    local i=$1 step=$2 n=${#M_KIND[@]} dir=1 k
+    (( step < 0 )) && { dir=-1; step=$(( -step )); }
+    for (( k = 0; k < step; k++ )); do
+        i=$(( (i + dir + n) % n ))
+        while [[ ${M_KIND[i]} != I ]]; do i=$(( (i + dir + n) % n )); done
+    done
+    MOVED=$i
+}
+
+menu_run() {
+    local crumb=$1 back=$2 def=${3:-} sel=-1 i buf='' msg='' n=${#M_KIND[@]} old_int
+    MENU_CHOICE=$back
+    for (( i = 0; i < n; i++ )); do
+        [[ ${M_KIND[i]} == I ]] || continue
+        (( sel < 0 )) && sel=$i
+        [[ -n $def && ${M_KEY[i]} == "$def" ]] && { sel=$i; break; }
+    done
+    (( sel >= 0 )) || return 0
+    (( TUI )) || { menu_plain "$crumb" "$back"; return; }
+
+    # 菜单打开时隐藏光标；Ctrl-C 退出前要把光标还原
+    old_int=$(trap -p INT)
+    trap 'printf "\033[?25h\n"; exit 130' INT
+    MENU_TOP=0
+    clear_screen
+    printf '\033[?25l'
+    while true; do
+        menu_draw "$crumb" "$sel" "$buf" "$msg"
+        msg=''
+        read_key || break
+        case $KEY in
+            up)   menu_move "$sel" -1; sel=$MOVED; buf='' ;;
+            down) menu_move "$sel" 1;  sel=$MOVED; buf='' ;;
+            pgup) menu_move "$sel" -5; sel=$MOVED; buf='' ;;
+            pgdn) menu_move "$sel" 5;  sel=$MOVED; buf='' ;;
+            home) menu_move $(( n - 1 )) 1; sel=$MOVED; buf='' ;;
+            end)  menu_move 0 -1; sel=$MOVED; buf='' ;;
+            [0-9])
+                (( ${#buf} >= 2 )) && buf=''
+                buf+=$KEY
+                menu_find "$buf" && sel=$FOUND ;;
+            bs)
+                buf=${buf%?}
+                [[ -n $buf ]] && menu_find "$buf" && sel=$FOUND ;;
+            enter)
+                if [[ -n $buf ]]; then
+                    if ! menu_find "$buf"; then msg="没有编号 $buf"; buf=''; continue; fi
+                    sel=$FOUND
+                fi
+                MENU_CHOICE=${M_KEY[sel]}
+                break ;;
+            q) MENU_CHOICE=$back; break ;;
+            esc)
+                if [[ -n $buf ]]; then buf=''
+                elif [[ -n $crumb ]]; then MENU_CHOICE=$back; break
+                fi ;;
+        esac
+    done
+    printf '\033[?25h'
+    if [[ -n $old_int ]]; then eval "$old_int"; else trap - INT; fi
+}
+
+# 不支持方向键时：列出全部条目，输入编号
+menu_plain() {
+    local crumb=$1 back=$2 i reply rule
+    while true; do
+        clear_screen
+        term_size
+        title_line "$crumb"
+        hr "$UI_W"; rule=$HR
+        printf '%s\n%s\n' "$TITLE" "$rule"
+        if (( ${#MENU_HEADER[@]} )); then
+            printf '%s\n' "${MENU_HEADER[@]}"
+            printf '%s\n' "$rule"
+        fi
+        for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
+            menu_line "$i" 0
+            printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
+        done
+        printf '%s\n' "$rule"
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -4276,6 +5934,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -4284,11 +5956,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -4296,13 +5971,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -4578,6 +6272,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -4586,11 +6294,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -4598,13 +6309,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -4804,7 +6534,8 @@ main() {
         (( HAVE_TTY )) || die "需要交互式终端，或者直接把新主机名写在参数里。"
         info "   ${DIM}只能用字母、数字、- 和 .，例如 web01 或 web01.example.com$NC"
         printf '\n'
-        read -r -p " $YELLOW?$NC 新主机名 ${DIM}（直接回车取消）$NC: " input </dev/tty || input=''
+        read_tty " $YELLOW?$NC 新主机名 ${DIM}（直接回车取消）$NC: " || READ_LINE=''
+        input=$READ_LINE
         [[ -n $input ]] || { info " 已取消，没有做任何修改。"; exit 0; }
     fi
 
@@ -4813,6 +6544,10 @@ main() {
     valid_hostname "$new" || die "主机名不合法：$input（每段 1-63 个字母、数字或 -，不能以 - 开头或结尾）"
     if [[ $new == "$old" ]]; then
         ok "主机名已经是 $new，无需修改。"
+        exit 0
+    fi
+    if [[ -z ${1:-} ]] && ! ask_yn "把主机名从 $old 改成 $BOLD$new$NC 吗？" y; then
+        info " 已取消，没有做任何修改。"
         exit 0
     fi
 
@@ -4897,6 +6632,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -4905,11 +6654,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -4917,13 +6669,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -5230,6 +7001,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -5238,11 +7023,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -5250,13 +7038,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -5379,15 +7186,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -5434,6 +7245,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -5471,7 +7283,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -5597,9 +7413,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -6127,6 +7945,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -6135,11 +7967,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -6147,13 +7982,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -6276,15 +8130,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -6331,6 +8189,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -6368,7 +8227,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -6494,9 +8357,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -6749,7 +8614,8 @@ add_key() {
     [[ -n $home && -d $home ]] || { warn "用户 $user 不存在或没有家目录。"; return 1; }
     group=$(id -gn "$user")
 
-    read -r -p " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " key </dev/tty || return 1
+    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || return 1
+    key=$READ_LINE
     printf '\n'
     if [[ $key == -----* ]]; then
         warn "这是私钥！私钥不要发给任何服务器，请粘贴 .pub 文件里的公钥。"
@@ -6946,6 +8812,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -6954,11 +8834,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -6966,13 +8849,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -7095,15 +8997,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -7150,6 +9056,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -7187,7 +9094,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -7313,9 +9224,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -7727,6 +9640,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -7735,11 +9662,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -7747,13 +9677,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -7876,15 +9825,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -7931,6 +9884,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -7968,7 +9922,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -8094,9 +10052,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
@@ -8504,6 +10464,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -8512,11 +10486,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -8524,13 +10501,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -9342,27 +11338,36 @@ main() {
         build_main_menu
         menu_run '' 0 "$last"
         last=$MENU_CHOICE
-        case $MENU_CHOICE in
-            1)  do_clear ;;
-            2)  run_own_menu "Swap 管理" "$SWAP_SH" ;;
-            3)  do_xanmod ;;
-            4)  do_ssh_check ;;
-            5)  run_own_menu "SSH 禁止密码登录" "$SSH_KEYONLY" ;;
-            6)  page "修改主机名"; run_script "$HOSTNAME_SH"; pause ;;
-            7)  run_own_menu "内核漏洞 CVE-2026-98432" "$CVE_98432_SH" ;;
-            8)  run_own_menu "sing-box 节点" "$SINGBOX" ;;
-            9)  do_apt_install "q" "$Q_SH" "$(status_q)" ;;
-            10) do_go ;;
-            11) run_own_menu "Docker + Compose" "$DOCKER_SH" ;;
-            12) do_motd ;;
-            13) do_tcpquality ;;
-            14) do_nodequality ;;
-            15) do_regioncheck ;;
-            16) do_installnet ;;
-            17) do_reinstall ;;
-            *)  clear_screen; info "再见。"; exit 0 ;;
-        esac
+        [[ $MENU_CHOICE == 0 ]] && { clear_screen; info "再见。"; exit 0; }
+        # 每个功能在子 shell 里运行：中途按 Ctrl-C（或功能里出错退出）只结束这个功能，回到主菜单
+        trap ':' INT
+        ( trap 'printf "\033[?25h\n"; exit 130' INT; run_feature "$MENU_CHOICE" )
+        (( $? == 130 )) && stty sane </dev/tty 2>/dev/null
+        trap 'printf "\n"; exit 130' INT
     done
+}
+
+run_feature() {
+    case $1 in
+        1)  do_clear ;;
+        2)  run_own_menu "Swap 管理" "$SWAP_SH" ;;
+        3)  do_xanmod ;;
+        4)  do_ssh_check ;;
+        5)  run_own_menu "SSH 禁止密码登录" "$SSH_KEYONLY" ;;
+        6)  page "修改主机名"; run_script "$HOSTNAME_SH"; pause ;;
+        7)  run_own_menu "内核漏洞 CVE-2026-98432" "$CVE_98432_SH" ;;
+        8)  run_own_menu "内核漏洞 CVE-2026-99288" "$CVE_99288_SH" ;;
+        9)  run_own_menu "sing-box 节点" "$SINGBOX" ;;
+        10) do_apt_install "q" "$Q_SH" "$(status_q)" ;;
+        11) do_go ;;
+        12) run_own_menu "Docker + Compose" "$DOCKER_SH" ;;
+        13) do_motd ;;
+        14) do_tcpquality ;;
+        15) do_nodequality ;;
+        16) do_regioncheck ;;
+        17) do_installnet ;;
+        18) do_reinstall ;;
+    esac
 }
 
 main "$@"

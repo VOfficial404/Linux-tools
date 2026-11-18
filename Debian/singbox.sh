@@ -89,6 +89,20 @@ fi
 BACK_LABEL='退出'
 [[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
 
+# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
+# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${TERM:-dumb} != dumb ]]; then
+        e=(-e)
+        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
+        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
 # ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
 ask_yn() {
     local prompt=$1 def=$2 hint='y/N' reply=''
@@ -97,11 +111,14 @@ ask_yn() {
         [[ $def == y ]]
         return
     fi
-    if (( HAVE_TTY )); then
-        read -r -p " $YELLOW?$NC $prompt $DIM[$hint]$NC " reply </dev/tty || reply=''
-    fi
+    while (( HAVE_TTY )); do
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        reply=$READ_LINE
+        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
+        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
+    done
     reply=${reply:-$def}
-    [[ $reply =~ ^[Yy] ]]
+    [[ $reply =~ ^([Yy]|是) ]]
 }
 
 # ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
@@ -109,13 +126,32 @@ ask_value() {
     local prompt=$1 def=$2 re=$3 reply='' shown=''
     [[ -n $def ]] && shown=" $DIM[$def]$NC"
     while true; do
-        read -r -p " $YELLOW?$NC $prompt$shown: " reply </dev/tty || reply=''
-        reply=${reply:-$def}
+        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
+        reply=${READ_LINE:-$def}
         if [[ $reply =~ $re ]]; then
             printf '%s' "$reply"
             return
         fi
         printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
+    done
+}
+
+# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
+# 直接回车得到空（由调用方决定空值的含义）
+ask_secret() {
+    local p1 p2
+    while true; do
+        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
+        printf '\n' >&2
+        [[ -z $p1 ]] && { SECRET=''; return; }
+        if [[ ! $p1 =~ $2 ]]; then
+            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
+            continue
+        fi
+        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
+        printf '\n' >&2
+        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
+        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
     done
 }
 
@@ -238,15 +274,19 @@ kv() {
 #   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
 #   MENU_HINT 可以换掉底部的按键提示
 #   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); MENU_HEADER=(); MENU_HINT=''; term_size; }
+menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
 # menu_group <组名> [说明]：组之间自动空一行
 menu_group() {
-    (( ${#M_KIND[@]} )) && { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}")
+    (( ${#M_KIND[@]} )) && menu_blank
+    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); }
-# menu_item <编号> <标题> [状态]
-menu_item() { M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); }
+menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
+menu_item() {
+    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
+    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
+    return 0
+}
 
 # menu_line <索引> <是否选中>：一行菜单放进 LINE
 menu_line() {
@@ -293,6 +333,7 @@ menu_draw() {
     (( hdr > room )) && hdr=$room
     (( hdr < 0 )) && hdr=0
     fixed=4
+    (( MENU_HAS_HELP )) && fixed=5
     (( hdr )) && fixed=$(( fixed + hdr + 1 ))
     h=$(( TERM_ROWS - fixed ))
     (( h > n )) && h=$n
@@ -330,7 +371,11 @@ menu_draw() {
     else
         out+="$rule$EL"$'\n'
     fi
-
+    # 高亮项的说明，放在底部横线下面
+    if (( MENU_HAS_HELP )); then
+        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
+        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+    fi
     if [[ -n $msg ]]; then
         out+=" $RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
@@ -456,9 +501,11 @@ menu_plain() {
         for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
             menu_line "$i" 0
             printf '%s\n' "$LINE"
+            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
         done
         printf '%s\n' "$rule"
-        read -r -p " 请输入编号（q 返回）: " reply </dev/tty || { MENU_CHOICE=$back; return; }
+        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        reply=$READ_LINE
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
