@@ -306,9 +306,11 @@ menu_line() {
 
 # menu_find <编号>：找到对应条目的索引放进 FOUND，找不到返回 1
 menu_find() {
-    local i
+    local i key=${1,,}
+    # 仅规范化菜单编号。用字符串处理前导零，避免八进制解析或整数回绕。
+    if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
     for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
-        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$1" ]] && { FOUND=$i; return 0; }
+        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$key" ]] && { FOUND=$i; return 0; }
     done
     return 1
 }
@@ -450,9 +452,12 @@ menu_run() {
             home) menu_move $(( n - 1 )) 1; sel=$MOVED; buf='' ;;
             end)  menu_move 0 -1; sel=$MOVED; buf='' ;;
             [0-9])
-                (( ${#buf} >= 2 )) && buf=''
-                buf+=$KEY
+                # 不把多位输入截成最后一位，避免 101 意外选中 1。
+                if [[ $buf == 0 || $buf == c ]]; then buf=''; fi
+                if (( ${#buf} < 3 )); then buf+=$KEY; fi
                 menu_find "$buf" && sel=$FOUND ;;
+            c)
+                if menu_find c; then buf=c; sel=$FOUND; fi ;;
             bs)
                 buf=${buf%?}
                 [[ -n $buf ]] && menu_find "$buf" && sel=$FOUND ;;
@@ -498,7 +503,7 @@ menu_plain() {
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
-            MENU_CHOICE=$reply
+            MENU_CHOICE=${M_KEY[FOUND]}
             return
         fi
         warn "没有编号：$reply"
@@ -529,15 +534,11 @@ mem_mb() { awk -v k="$1:" '$1 == k { print int($2 / 1024); exit }' /proc/meminfo
 
 # parse_size <输入>：2G / 512M / 1024 / 2GB -> MB；格式不对时返回 1
 parse_size() {
-    local s=${1^^}
-    s=${s%B}
+    local factor=1
     # 在 Bash 整数运算前限制有效位数，连同 G 到 M 的换算也不会溢出。
-    [[ $s =~ ^0*[0-9]{1,15}[MG]?$ ]] || return 1
-    case $s in
-        *G) [[ ${s%G} =~ ^[0-9]+$ ]] && echo $(( 10#${s%G} * 1024 )) ;;
-        *M) [[ ${s%M} =~ ^[0-9]+$ ]] && echo $(( 10#${s%M} )) ;;
-        *)  [[ $s =~ ^[0-9]+$ ]] && echo $(( 10#$s )) ;;
-    esac
+    [[ $1 =~ ^0*([0-9]{1,15})([[:blank:]]*([MmGg])[Bb]?)?$ ]] || return 1
+    [[ ${BASH_REMATCH[3]} == [Gg] ]] && factor=1024
+    echo $(( 10#${BASH_REMATCH[1]} * factor ))
 }
 
 # 建议大小：内存 ≤2G 取 2 倍，≤8G 取 1 倍，更大取 4G；按 256M 取整
@@ -798,8 +799,11 @@ interactive_add() {
     page "Swap 管理 $G_ARROW 添加 / 调整"
     kv 建议大小 "$BOLD$(human_mb "$rec")$NC ${DIM}（内存 ≤2G 取 2 倍，≤8G 取 1 倍，更大取 4G）$NC"; info "$KV"
     printf '\n'
-    input=$(ask_value "swap 大小（如 1G、512M，纯数字按 MB）" "${rec}M" '^[0-9]+[MmGg]?[Bb]?$')
-    mb=$(parse_size "$input") || { warn "大小格式不对：$input"; return 1; }
+    while true; do
+        input=$(ask_value "swap 大小（如 1G、512M，纯数字按 MB）" "${rec}M" '.*')
+        mb=$(parse_size "$input") && break
+        warn "大小格式不对：$input"
+    done
     if [[ -e $SWAPFILE ]]; then
         ask_yn "已有 $SWAPFILE，将改为 $(human_mb "$mb")（先关闭旧的再重新创建），继续吗？" y || return 0
     else
@@ -859,7 +863,7 @@ menu() {
 main() {
     local action='' arg='' mb
     case ${1:-} in
-        -a|--add)        action=add;        arg=${2:-} ;;
+        -a|--add)        action=add; shift; arg="$*" ;;
         -r|--remove)     action=remove ;;
         -s|--swappiness) action=swappiness; arg=${2:-} ;;
         -h|--help)       usage; exit 0 ;;

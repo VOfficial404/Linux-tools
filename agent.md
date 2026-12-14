@@ -27,7 +27,9 @@ git status --short
 
 | 测试文件 | 定位失败时先看这里 |
 |---|---|
-| `tests/maintenance.sh` | Swap 签名、挂载表写入和备份、SSH 配置撤销、清理范围 |
+| `tests/clear-input.sh` | 日志容量、清理编号与模拟的 journalctl 参数 |
+| `tests/navigation.sh` | 方向键菜单和普通模式的编号、字母快捷键 |
+| `tests/maintenance.sh` | Swap 容量与签名、挂载表写入和备份、SSH 配置撤销、清理范围 |
 | `tests/hostname.sh` | hosts 替换和权限、部分失败提示、cloud-init 已有文件 |
 | `tests/installers.sh` | 下载摘要、替换失败恢复、软件源和配置写入 |
 | `tests/detection.sh` | 模拟服务端包状态、内核运行构建和容器场景 |

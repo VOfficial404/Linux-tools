@@ -8,7 +8,7 @@ for f in update-motd/20-DSH{,-32,-mono,-mono-32} update-motd/25-sysinfo; do
     sh -n "$f"
     if command -v dash >/dev/null; then dash -n "$f"; fi
 done
-for t in maintenance hostname installers detection menu; do bash "tests/$t.sh"; done
+for t in maintenance hostname installers detection menu clear-input navigation; do bash "tests/$t.sh"; done
 
 # 只在 Linux 普通用户下运行已审查过的入口，避免将安装脚本误当成支持 --help。
 if [[ $OSTYPE == linux* && $EUID != 0 ]]; then
@@ -18,11 +18,14 @@ if [[ $OSTYPE == linux* && $EUID != 0 ]]; then
         [[ $output == *用法* ]] || { printf '%s 未打印用法\n' "$f" >&2; exit 1; }
     done
     for f in menu.sh linux-tools.sh; do
+        # 用本地文件模拟 README 的 Bash 进程替换，离线验证帮助页。
+        output=$(timeout 5 bash <(cat -- "$f") --help </dev/null) || exit 1
+        [[ $output == *用法* ]] || { printf '%s 进程替换启动失败\n' "$f" >&2; exit 1; }
         rc=0
         output=$(timeout 5 bash "$f" </dev/null 2>&1) || rc=$?
         [[ $rc == 1 && $output == *root* ]] || { printf '%s 未拒绝普通用户\n' "$f" >&2; exit 1; }
     done
-    printf 'Linux 入口验证通过，%d 个帮助页、2 个权限检查\n' "${#help_scripts[@]}"
+    printf 'Linux 入口验证通过，%d 个帮助页、2 个进程替换、2 个权限检查\n' "${#help_scripts[@]}"
 else
     printf '跳过入口验证，需以 Linux 普通用户运行\n'
 fi

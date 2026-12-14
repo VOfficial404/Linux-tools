@@ -12,7 +12,27 @@
 
 ## 运行方式
 
-用 root 运行（整合版，一个文件包含全部脚本，推荐）：
+### 直接运行，不在当前目录保存入口脚本
+
+在 **root 的 Bash 终端**中任选一条。普通用户可先执行 `sudo -i`，确认当前 shell 是 Bash。命令会联网获取并立即执行 `main` 上的代码，仅在信任来源时使用。
+
+**整合版**内置全部项目脚本，下载一次即可打开菜单。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/linux-tools.sh)
+```
+
+**在线版**只获取菜单，选中功能后再下载对应脚本。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/menu.sh)
+```
+
+这两种方式都会使用临时目录。网络不稳定或想先审阅代码时，建议先完整下载再运行。
+
+### 下载到本地运行
+
+在可信目录里保存整合版，下载成功后再启动。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/linux-tools.sh -o linux-tools.sh && sudo bash linux-tools.sh

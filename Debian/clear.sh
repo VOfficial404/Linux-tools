@@ -313,9 +313,11 @@ menu_line() {
 
 # menu_find <编号>：找到对应条目的索引放进 FOUND，找不到返回 1
 menu_find() {
-    local i
+    local i key=${1,,}
+    # 仅规范化菜单编号。用字符串处理前导零，避免八进制解析或整数回绕。
+    if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
     for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
-        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$1" ]] && { FOUND=$i; return 0; }
+        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$key" ]] && { FOUND=$i; return 0; }
     done
     return 1
 }
@@ -457,9 +459,12 @@ menu_run() {
             home) menu_move $(( n - 1 )) 1; sel=$MOVED; buf='' ;;
             end)  menu_move 0 -1; sel=$MOVED; buf='' ;;
             [0-9])
-                (( ${#buf} >= 2 )) && buf=''
-                buf+=$KEY
+                # 不把多位输入截成最后一位，避免 101 意外选中 1。
+                if [[ $buf == 0 || $buf == c ]]; then buf=''; fi
+                if (( ${#buf} < 3 )); then buf+=$KEY; fi
                 menu_find "$buf" && sel=$FOUND ;;
+            c)
+                if menu_find c; then buf=c; sel=$FOUND; fi ;;
             bs)
                 buf=${buf%?}
                 [[ -n $buf ]] && menu_find "$buf" && sel=$FOUND ;;
@@ -505,7 +510,7 @@ menu_plain() {
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
-            MENU_CHOICE=$reply
+            MENU_CHOICE=${M_KEY[FOUND]}
             return
         fi
         warn "没有编号：$reply"
@@ -779,6 +784,8 @@ scan_journal() {
     fi
 }
 step_journal() {
+    # 两项都为 0 时无清理目标，也不必轮转日志。
+    if [[ $JOURNAL_KEEP_DAYS == 0 && $JOURNAL_MAX_SIZE == 0[KMG] ]]; then return 0; fi
     # 先 rotate，否则正在写入的日志文件无法被 vacuum 回收
     run journalctl --rotate
     run journalctl --vacuum-time="${JOURNAL_KEEP_DAYS}d" --vacuum-size="$JOURNAL_MAX_SIZE"
@@ -1007,7 +1014,7 @@ show_menu() {
 }
 
 choose_items_plain() {
-    local input tok i toks
+    local input tok i toks total=${#ITEM_ID[@]}
     while true; do
         show_menu
         printf '\n %s输入编号切换选中（可输入多个，如 "5 8"），a 全选，n 全不选，回车下一步，q 退出%s\n' "$DIM" "$NC"
@@ -1024,8 +1031,10 @@ choose_items_plain() {
             *)
                 read -ra toks <<<"${input//,/ }"
                 for tok in "${toks[@]}"; do
-                    if [[ $tok =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#ITEM_ID[@]} )); then
-                        i=$((tok - 1))
+                    # 先去掉前导零并限制有效位数，再按十进制计算。
+                    if [[ $tok =~ ^0*([1-9][0-9]*)$ ]] &&
+                       (( ${#BASH_REMATCH[1]} <= ${#total} && 10#${BASH_REMATCH[1]} <= total )); then
+                        i=$((10#${BASH_REMATCH[1]} - 1))
                         if (( ITEM_AVAIL[i] )); then
                             ITEM_ON[i]=$((1 - ITEM_ON[i]))
                         else
@@ -1040,6 +1049,34 @@ choose_items_plain() {
     done
 }
 
+# systemd 用无符号 64 位表示字节和微秒，find 的时间按有符号 64 位秒计。
+ask_cleanup_number() {
+    local prompt=$1 def=$2 limit=$3 value unit='' re='^0*([0-9]+)$'
+    [[ $3 == size ]] && re='^0*([0-9]+)([[:blank:]]*([KkMmGg])[Bb]?)?$'
+    while true; do
+        read_tty " $YELLOW?$NC $prompt $DIM[$def]$NC: " || READ_LINE=''
+        value=${READ_LINE:-$def}
+        if [[ $value =~ $re ]]; then
+            value=${BASH_REMATCH[1]}
+            if [[ $3 == size ]]; then
+                unit=${BASH_REMATCH[3]:-M}
+                unit=${unit^^}
+                case $unit in
+                    K) limit=18014398509481983 ;;
+                    M) limit=17592186044415 ;;
+                    G) limit=17179869183 ;;
+                esac
+            fi
+            # 先比较位数，避免超长输入在算术比较时回绕。
+            if (( ${#value} <= ${#limit} && 10#$value <= limit )); then
+                printf '%s%s' "$value" "$unit"
+                return
+            fi
+        fi
+        warn '格式无效或数值过大，请重新输入。'
+    done
+}
+
 # 选中项目的细节设置
 configure_selected() {
     (( ASSUME_YES )) && return
@@ -1051,12 +1088,12 @@ configure_selected() {
     fi
     if is_on journal; then
         section "systemd 日志"
-        JOURNAL_KEEP_DAYS=$(ask_value "保留最近几天" "$JOURNAL_KEEP_DAYS" '^[0-9]+$')
-        JOURNAL_MAX_SIZE=$(ask_value "总大小上限（如 200M、1G）" "$JOURNAL_MAX_SIZE" '^[0-9]+[KMG]$')
+        JOURNAL_KEEP_DAYS=$(ask_cleanup_number "保留最近几天（0 不限天数）" "$JOURNAL_KEEP_DAYS" 213503982)
+        JOURNAL_MAX_SIZE=$(ask_cleanup_number "总大小上限（100、100m、1GB，默认 M，0 不限）" "$JOURNAL_MAX_SIZE" size)
     fi
     if is_on tmp; then
         section "临时文件"
-        TMP_MAX_AGE_DAYS=$(ask_value "删除多少天没用过的文件" "$TMP_MAX_AGE_DAYS" '^[0-9]+$')
+        TMP_MAX_AGE_DAYS=$(ask_cleanup_number "删除多少天没用过的文件" "$TMP_MAX_AGE_DAYS" 106751991167300)
     fi
     if is_on docker; then
         section "Docker 清理程度"
@@ -1079,7 +1116,13 @@ show_plan() {
         (( ITEM_ON[i] )) || continue
         id=${ITEM_ID[i]}; extra=''
         case "$id" in
-            journal) extra="保留 ${JOURNAL_KEEP_DAYS} 天，上限 ${JOURNAL_MAX_SIZE}" ;;
+            journal)
+                if [[ $JOURNAL_KEEP_DAYS == 0 ]]; then extra='不限天数'; else extra="保留 $JOURNAL_KEEP_DAYS 天"; fi
+                if [[ $JOURNAL_MAX_SIZE == 0[KMG] ]]; then
+                    if [[ $JOURNAL_KEEP_DAYS == 0 ]]; then extra='跳过日志清理'; else extra+='，不限大小'; fi
+                else
+                    extra+="，上限 $JOURNAL_MAX_SIZE"
+                fi ;;
             tmp)     extra="超过 ${TMP_MAX_AGE_DAYS} 天未用" ;;
             docker)  extra="程度 ${DOCKER_LEVEL}" ;;
         esac

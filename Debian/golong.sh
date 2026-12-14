@@ -264,12 +264,15 @@ case "$(uname -m)" in
   *) die "不支持的架构：$(uname -m)" ;;
 esac
 
-# 未指定版本时取官方最新稳定版（输出第一行形如 go1.23.4）
-if [ -z "$GO_VERSION" ]; then
-  GO_VERSION=$(curl -fsSL "https://go.dev/VERSION?m=text" | head -n 1 | sed 's/^go//') \
-    || die "无法获取最新版本号，请用 GO_VERSION=x.y.z 指定"
-fi
-[[ $GO_VERSION =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "版本号格式不对：$GO_VERSION"
+resolve_go_version() {
+  if [[ -z $GO_VERSION || ${GO_VERSION,,} == latest ]]; then
+    GO_VERSION=$(curl -fsSL "https://go.dev/VERSION?m=text" | head -n 1) \
+      || die "无法获取最新版本号，请用 GO_VERSION=x.y.z 指定"
+  fi
+  GO_VERSION=${GO_VERSION#[Gg][Oo]}
+  [[ $GO_VERSION =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "版本号格式不对：$GO_VERSION"
+}
+resolve_go_version
 
 # 已安装版本检查（直接用绝对路径，不依赖当前 PATH）
 GO_BIN="$INSTALL_DIR/go/bin/go"

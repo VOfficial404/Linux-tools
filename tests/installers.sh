@@ -28,6 +28,7 @@ for part in "$checksum" "$swap_go" "$import_q" "$update_docker" "$write_config" 
     [[ -n $part ]] || exit 1
 done
 
+source <(sed -n '/^resolve_go_version() {/,/^}/p' Debian/golong.sh)
 PATH=/dev/null
 step() { :; }
 warn() { :; }
@@ -50,6 +51,17 @@ expect() {
     set -e
     [[ $got == "$want" ]] || { printf 'FAIL %s (%s != %s)\n' "$1" "$got" "$want" >&2; exit 1; }
 }
+
+check_go_version() {
+    local GO_VERSION=$1
+    curl() { printf 'go1.24.0\n'; }
+    head() { local line; read -r line; printf '%s' "$line"; }
+    resolve_go_version
+    [[ $GO_VERSION == "$2" ]]
+}
+for ver in '' latest LaTeSt; do expect 0 check_go_version "$ver" 1.24.0; done
+for ver in 1.23.4 go1.23.4 GO1.23.4; do expect 0 check_go_version "$ver" 1.23.4; done
+for ver in go golatest gogo1.23.4 1.23.4beta; do expect 17 check_go_version "$ver" ''; done
 
 check_digest() {
     local url=unused package=archive temp_dir=. digest=$1

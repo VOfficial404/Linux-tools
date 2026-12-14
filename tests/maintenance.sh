@@ -48,7 +48,40 @@ load_fn swap parse_size
 load_fn swap remove_swapfile
 check '保留前导零及单位解析' test "$(parse_size 02GB)" = 2048
 check '拒绝会回绕到 64M 的大小' reject parse_size 18446744073709551680M
+check '纯数字按十进制 MB' test "$(parse_size 0089)" = 89
+for size in 89m 89M 89mb '89 mB' '89  Mb'; do
+    check "$size 按 MB 解析" test "$(parse_size "$size")" = 89
+done
+for size in 2g 2G 2gb '2 Gb' '02 gB'; do
+    check "$size 按 GB 解析" test "$(parse_size "$size")" = 2048
+done
+for size in '' B 100B 100b '100 B' -1G 1.5G '1 2M' '2 G B' 2GiB 9007199254740992G; do
+    check "拒绝无效大小 [$size]" reject parse_size "$size"
+done
 SWAPFILE="$sandbox/swapfile"
+(
+    load_fn swap ask_value
+    load_fn swap interactive_add
+    load_fn swap main
+    DIM='' NC='' RED='' YELLOW='' G_ARROW='' BOLD='' KV=''
+    page() { :; }
+    kv() { :; }
+    recommend_mb() { echo 512; }
+    human_mb() { echo "$1"; }
+    read_tty() { IFS= read -r READ_LINE; }
+    ask_yn() { return 0; }
+    add_swap() { added=$1; }
+    detect_container() { :; }
+    die() { [[ $1 == 请使用* ]] || exit 1; }
+    interactive_add <<<'100B
+02 gB'
+    [[ $added == 2048 ]]
+    main --add 08 G
+    [[ $added == 8192 ]]
+    main -a '089 mB'
+    [[ $added == 89 ]]
+    if (main --add 100 B); then exit 1; fi
+)
 swapfile_active() { return 1; }
 swapon() { return 1; }
 swapoff() { return 1; }

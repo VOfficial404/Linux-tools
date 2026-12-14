@@ -94,6 +94,24 @@ remove_logos "$MOTD_DIR/20-DSH-mono"
 motd_uninstall
 [[ $(cat "$MOTD_FILE") == original && ! -e $MOTD_BACKUP && -f $MOTD_DIR/20-DSH-custom && ! -e $MOTD_DIR/20-DSH-mono ]]
 
+(
+    source <(sed -n '/^ask_value() /,/^}/p; /^do_go() /,/^}/p' menu.sh)
+    GOLANG=Debian/golong.sh RED='' YELLOW='' BADGE=''
+    page() { :; }
+    badge() { :; }
+    status_go() { :; }
+    pause() { :; }
+    read_tty() { IFS= read -r READ_LINE; }
+    run_script() { [[ $1 == "GO_VERSION=$expected" && $2 == "$GOLANG" ]]; }
+    expected=''
+    do_go <<<$'LaTeSt\n1.23.4'
+    expected=1.23.4
+    for ver in 1.23.4 go1.23.4 GO1.23.4; do
+        do_go <<<"$ver"
+    done
+    do_go <<<$'golatest\n1.23.4' 2>/dev/null
+) >/dev/null
+
 ask_value() { printf '00089'; }
 [[ $(ask_port test) == 89 ]]
 page() { :; }

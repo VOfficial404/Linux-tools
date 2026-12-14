@@ -290,9 +290,11 @@ menu_line() {
 
 # menu_find <编号>：找到对应条目的索引放进 FOUND，找不到返回 1
 menu_find() {
-    local i
+    local i key=${1,,}
+    # 仅规范化菜单编号。用字符串处理前导零，避免八进制解析或整数回绕。
+    if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
     for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
-        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$1" ]] && { FOUND=$i; return 0; }
+        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$key" ]] && { FOUND=$i; return 0; }
     done
     return 1
 }
@@ -434,9 +436,12 @@ menu_run() {
             home) menu_move $(( n - 1 )) 1; sel=$MOVED; buf='' ;;
             end)  menu_move 0 -1; sel=$MOVED; buf='' ;;
             [0-9])
-                (( ${#buf} >= 2 )) && buf=''
-                buf+=$KEY
+                # 不把多位输入截成最后一位，避免 101 意外选中 1。
+                if [[ $buf == 0 || $buf == c ]]; then buf=''; fi
+                if (( ${#buf} < 3 )); then buf+=$KEY; fi
                 menu_find "$buf" && sel=$FOUND ;;
+            c)
+                if menu_find c; then buf=c; sel=$FOUND; fi ;;
             bs)
                 buf=${buf%?}
                 [[ -n $buf ]] && menu_find "$buf" && sel=$FOUND ;;
@@ -482,7 +487,7 @@ menu_plain() {
         [[ -z $reply ]] && continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
         if menu_find "$reply"; then
-            MENU_CHOICE=$reply
+            MENU_CHOICE=${M_KEY[FOUND]}
             return
         fi
         warn "没有编号：$reply"
