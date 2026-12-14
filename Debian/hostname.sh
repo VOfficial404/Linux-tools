@@ -93,7 +93,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -249,10 +250,10 @@ kv() {
 }
 # <<< lib/ui.sh <<<
 
-# 合法主机名：每段 1-63 个字符，只含字母、数字和 -，不能以 - 开头或结尾；总长不超过 253
+# Linux 内核主机名最多 64 字节；分段读取前先检查整个参数，避免漏掉换行后的内容。
 valid_hostname() {
-    local h=$1 label labels=()
-    [[ -n $h && ${#h} -le 253 && $h != *. && $h != .* ]] || return 1
+    local LC_ALL=C h=$1 label labels=()
+    [[ ${#h} -le 64 && $h =~ ^[a-z0-9.-]+$ && $h != *. && $h != .* ]] || return 1
     IFS='.' read -ra labels <<<"$h"
     for label in "${labels[@]}"; do
         [[ $label =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
@@ -273,21 +274,33 @@ set_hostname() {
 # 把 /etc/hosts 的 127.0.1.1 一行改成新主机名，没有就加一行
 update_hosts() {
     local new=$1 old=$2 short=${1%%.*} entry tmp b
-    [[ -f $HOSTS ]] || return 0
+    if [[ -L $HOSTS || ! -f $HOSTS ]]; then
+        warn "拒绝更新 $HOSTS：文件不存在、不是普通文件或是符号链接。"
+        return 1
+    fi
     if [[ $new == *.* ]]; then entry="127.0.1.1	$new $short"; else entry="127.0.1.1	$new"; fi
 
-    b="$HOSTS.bak.$(date +%Y%m%d_%H%M%S)"
-    cp -a "$HOSTS" "$b"
-    tmp=$(mktemp) || return 1
-    if grep -qE '^[[:space:]]*127\.0\.1\.1[[:space:]]' "$HOSTS"; then
-        awk -v e="$entry" '$1 == "127.0.1.1" && !done { print e; done = 1; next } { print }' "$HOSTS" > "$tmp"
-    else
-        cat "$HOSTS" > "$tmp"
-        printf '%s\n' "$entry" >> "$tmp"
+    b=$(mktemp -- "$HOSTS.bak.XXXXXXXX") || return 1
+    if ! cp -a -- "$HOSTS" "$b"; then
+        rm -f -- "$b"
+        warn "备份 $HOSTS 失败。"
+        return 1
     fi
-    # 用 cat 写回，保留原文件的权限和属主
-    cat "$tmp" > "$HOSTS"
-    rm -f -- "$tmp"
+    tmp=$(mktemp -- "$HOSTS.tmp.XXXXXXXX") || return 1
+    # 从备份生成新内容。awk 的 print 会补齐末行换行，pipefail 捕获读取失败。
+    if ! cat -- "$b" | awk -v e="$entry" '
+        $1 == "127.0.1.1" && !done { print e; done = 1; next }
+        { print }
+        END { if (!done) print e }
+    ' > "$tmp" ||
+       ! chown --reference="$b" -- "$tmp" ||
+       ! chmod --reference="$b" -- "$tmp" ||
+       [[ -L $HOSTS ]] || ! mv -fT -- "$tmp" "$HOSTS"; then
+        # 容器中的 hosts 可能是挂载点，不能原子替换时也不能直接覆盖。
+        rm -f -- "$tmp"
+        warn "更新 $HOSTS 失败，原文件备份在 $b。"
+        return 1
+    fi
     ok "已更新 $HOSTS：$entry"
     info "   ${DIM}原文件备份在 $b$NC"
 
@@ -301,15 +314,31 @@ update_hosts() {
 
 # cloud-init 的 preserve_hostname 默认是 false，重启时会把主机名改回服务商设置的值
 keep_with_cloud_init() {
+    local tmp
     [[ -d /etc/cloud ]] || return 0
     command -v cloud-init >/dev/null 2>&1 || return 0
+    if [[ -L $CLOUD_CFG_DIR || -L $CLOUD_KEEP ]]; then
+        warn "拒绝通过符号链接写入 $CLOUD_KEEP。"
+        return 1
+    fi
     if grep -rqsE '^[[:space:]]*preserve_hostname:[[:space:]]*true' /etc/cloud/cloud.cfg "$CLOUD_CFG_DIR"; then
+        return 0
+    fi
+    if [[ -e $CLOUD_KEEP ]]; then
+        warn "$CLOUD_KEEP 已存在，保留原配置，请手动检查 preserve_hostname。"
         return 0
     fi
     warn "检测到 cloud-init，它默认会在重启时把主机名改回服务商面板里的名字。"
     if ask_yn "让 cloud-init 保留新主机名吗？（写入 $CLOUD_KEEP）" y; then
-        mkdir -p "$CLOUD_CFG_DIR"
-        printf '# 由 Linux-tools hostname.sh 生成：重启时不要改回主机名\npreserve_hostname: true\n' > "$CLOUD_KEEP"
+        mkdir -p -- "$CLOUD_CFG_DIR" || return 1
+        tmp=$(mktemp -- "$CLOUD_KEEP.tmp.XXXXXXXX") || return 1
+        # 只在目标仍不存在时发布完整文件，避免覆盖同时创建的手工配置。
+        if ! printf '# 由 Linux-tools hostname.sh 生成：重启时不要改回主机名\npreserve_hostname: true\n' > "$tmp" ||
+           ! ln -T -- "$tmp" "$CLOUD_KEEP"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        rm -f -- "$tmp" || return 1
         ok "已写入 $CLOUD_KEEP"
     else
         info " 没有修改 cloud-init，重启后主机名可能会被改回去。"
@@ -339,7 +368,7 @@ main() {
 
     new=${input,,}
     [[ $new != "$input" ]] && info "   ${DIM}主机名不区分大小写，统一用小写：$new$NC"
-    valid_hostname "$new" || die "主机名不合法：$input（每段 1-63 个字母、数字或 -，不能以 - 开头或结尾）"
+    valid_hostname "$new" || die "主机名不合法：$input（总长最多 64 字节，每段 1-63 个字母、数字或 -，不能以 - 开头或结尾）"
     if [[ $new == "$old" ]]; then
         ok "主机名已经是 $new，无需修改。"
         exit 0
@@ -351,8 +380,8 @@ main() {
 
     set_hostname "$new" || die "修改主机名失败。"
     ok "主机名已改为 $new"
-    update_hosts "$new" "$old"
-    keep_with_cloud_init
+    update_hosts "$new" "$old" || die "主机名已改为 $new，但更新 $HOSTS 失败。请手动检查 127.0.1.1 的映射。"
+    keep_with_cloud_init || die "主机名已改为 $new，但配置 cloud-init 失败，重启后主机名可能会被改回去。"
     info "   ${DIM}当前 shell 的提示符要重新登录后才会显示新主机名。$NC"
 }
 

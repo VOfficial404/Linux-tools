@@ -107,7 +107,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -859,7 +860,8 @@ scan_usercache() {
 step_usercache() {
     local d
     for d in "${CACHE_DIRS[@]}"; do
-        run find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        # 让 find 自己删除，避免递归 rm 进入缓存中的其他文件系统。
+        run find "$d" -xdev -mindepth 1 -delete
     done
 }
 

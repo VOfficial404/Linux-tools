@@ -111,7 +111,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -599,7 +600,6 @@ install_docker() {
         warn "以下软件包与 Docker 官方版冲突，需要先卸载：${conflicts[*]}"
         info " /var/lib/docker 里的镜像、容器和数据卷会保留，但用旧版跑着的容器会停止。"
         ask_yn "卸载这些软件包并继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
-        apt_get remove -y "${conflicts[@]}" || { warn "卸载冲突的软件包失败"; return 1; }
     fi
 
     # ---- 依赖 ---------------------------------------------------------------
@@ -608,7 +608,7 @@ install_docker() {
     [[ -f /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
     if (( ${#missing[@]} )); then
         step "安装依赖：${missing[*]} ..."
-        { apt_get update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
+        { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
     fi
 
     # ---- 软件源 -------------------------------------------------------------
@@ -625,15 +625,18 @@ install_docker() {
         fi
     fi
 
-    install -d -m 755 /etc/apt/keyrings
-    tmp=$(mktemp) || return 1
+    install -d -m 755 /etc/apt/keyrings || return 1
+    tmp=$(mktemp "$KEYRING.XXXXXXXX") || return 1
     if ! curl -fsSL --max-time 30 "$base/gpg" -o "$tmp" || ! gpg --show-keys "$tmp" >/dev/null 2>&1; then
         rm -f -- "$tmp"
         warn "下载或校验签名密钥失败：$base/gpg"
         return 1
     fi
-    install -m 644 "$tmp" "$KEYRING"
-    rm -f -- "$tmp"
+    if ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$KEYRING"; then
+        rm -f -- "$tmp"
+        warn "安装签名密钥失败：$KEYRING"
+        return 1
+    fi
 
     # 以前按别的教程加过的 Docker 源（signed-by 不同）会让 apt update 报冲突，先停用
     while IFS= read -r f; do others+=("$f"); done < <(
@@ -641,17 +644,29 @@ install_docker() {
         grep -vxF "$SOURCE_LIST")
     if (( ${#others[@]} )); then
         for f in "${others[@]}"; do
-            mv -f -- "$f" "$f.linux-tools.bak"
+            if [[ -e $f.linux-tools.bak || -L $f.linux-tools.bak ]] ||
+               ! mv -T -- "$f" "$f.linux-tools.bak"; then
+                warn "无法安全备份 $f，请检查已有备份和软件源。"
+                return 1
+            fi
             info " 已停用以前的 Docker 软件源：$f（改名为 $f.linux-tools.bak）"
         done
     fi
 
-    printf 'deb [arch=%s signed-by=%s] %s %s stable\n' "$arch" "$KEYRING" "$base" "$codename" > "$SOURCE_LIST"
-    chmod 644 "$SOURCE_LIST"
+    tmp=$(mktemp "$SOURCE_LIST.XXXXXXXX") || return 1
+    if ! printf 'deb [arch=%s signed-by=%s] %s %s stable\n' "$arch" "$KEYRING" "$base" "$codename" > "$tmp" ||
+       ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$SOURCE_LIST"; then
+        rm -f -- "$tmp"
+        warn "写入软件源失败：$SOURCE_LIST"
+        return 1
+    fi
 
     # ---- 安装 ---------------------------------------------------------------
     step "安装 Docker 和 Docker Compose（已安装时会升级到最新版）..."
-    apt_get update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
+    apt_get -o APT::Update::Error-Mode=any update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
+    if (( ${#conflicts[@]} )); then
+        apt_get remove -y "${conflicts[@]}" || { warn "卸载冲突的软件包失败"; return 1; }
+    fi
     apt_get install -y "${PACKAGES[@]}" || { warn "Docker 安装失败"; return 1; }
     hash -r
 
@@ -663,10 +678,10 @@ install_docker() {
     fi
 
     # ---- 可选设置 -----------------------------------------------------------
-    if [[ ! -s $DAEMON_JSON ]]; then
+    if [[ ! -e $DAEMON_JSON && ! -L $DAEMON_JSON ]]; then
         if ask_yn "配置容器日志轮转（每个容器最多保留 3 个 10M 的日志文件）吗？" y; then
-            install -d -m 755 /etc/docker
-            cat > "$DAEMON_JSON" <<'EOF'
+            install -d -m 755 /etc/docker || return 1
+            cat > "$DAEMON_JSON" <<'EOF' || return 1
 {
   "log-driver": "json-file",
   "log-opts": {
@@ -675,7 +690,8 @@ install_docker() {
   }
 }
 EOF
-            systemctl restart docker && ok "已写入 $DAEMON_JSON（只对之后新建的容器生效）"
+            systemctl restart docker || { warn "Docker 重启失败，请检查 $DAEMON_JSON"; return 1; }
+            ok "已写入 $DAEMON_JSON（只对之后新建的容器生效）"
         fi
     else
         info " 已存在 $DAEMON_JSON，没有修改。"

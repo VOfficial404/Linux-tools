@@ -207,12 +207,19 @@ elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
 	cg_quota=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null)
 	cg_period=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null)
 fi
-# v1 的 memsw 是「内存+交换」合计上限，减去内存上限才是交换上限
+# v1 的 memsw 同时包含内存和交换。两次读取有时间差，负差值按 0 显示。
+memsw_delta() {
+	case "$1" in ''|*[!0-9]*) return 0 ;; esac
+	case "$2" in ''|*[!0-9]*) return 0 ;; esac
+	if [ "$1" -gt "$2" ]; then printf '%s' "$(( $1 - $2 ))"; else printf '0'; fi
+}
 if [ "$cgver" = 1 ]; then
-	case "$cg_swap_limit$cg_mem_limit" in
-		*[!0-9]*) ;;
-		*) [ "$cg_swap_limit" -gt "$cg_mem_limit" ] && cg_swap_limit=$(( cg_swap_limit - cg_mem_limit )) ;;
+	# 内核用接近 LONG_MAX 的页对齐值表示无限制，不能将两个无限额相减为 0。
+	case "$cg_swap_limit" in
+		9223372036854??????) cg_swap_limit='' ;;
+		*) cg_swap_limit=$(memsw_delta "$cg_swap_limit" "$cg_mem_limit") ;;
 	esac
+	cg_swap_used=$(memsw_delta "$cg_swap_used" "$cg_mem_used")
 fi
 
 cores=$(nproc 2>/dev/null)
@@ -282,10 +289,10 @@ swapinfo=$(awk -v lim="$cg_swap_limit" -v used="$cg_swap_used" '
 		host = t * 1024
 		L = n(lim)
 		if (L == 0) exit
-		if (L > 0 && L < host) {
+		if (L > 0 && L <= host) {
 			tot = L
 			U = n(used)
-			if (U < 0 || U > L) U = 0
+			if (U < 0) exit
 		} else {
 			tot = host
 			U = (t - f) * 1024

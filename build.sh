@@ -20,53 +20,68 @@ DELIM="__LT_PAYLOAD_END__"
 
 die() { echo "错误：$*" >&2; exit 1; }
 
-grep -qxF "$MARKER" menu.sh || die "menu.sh 里找不到标记行：$MARKER"
+[[ $(grep -cxF "$MARKER" menu.sh) == 1 ]] || die "menu.sh 应有且只有一个标记行：$MARKER"
 
-shopt -s nullglob
+# 仅打包菜单实际使用的文件。不要把编辑器备份、临时文件一同发布。
+files=(
+  Debian/{clear,cve-2026-98432,cve-2026-99288,docker,golong,hostname,q,singbox,ssh-keyonly,swap,xanmod-kernel}.sh
+  ssh-check.sh update-motd/{20-DSH,20-DSH-32,20-DSH-mono,20-DSH-mono-32,25-sysinfo}
+)
+for f in menu.sh lib/{menu,ui}.sh "${files[@]}"; do
+  [[ -f $f && -r $f && ! -L $f ]] || die "缺少可读的普通文件：$f"
+  ! grep -q $'\r' "$f" || die "$f 包含 CR，请转换为 LF"
+  case $f in
+    update-motd/*) sh -n "$f" ;;
+    *) bash -n "$f" ;;
+  esac || die "$f 有语法错误"
+done
+stage=$(mktemp -d ./.lt-build.XXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
 
 # ---- 第一步：把 lib/ 里的公共代码同步进各脚本 ----
 # 每个脚本都要能单独下载运行，所以公共的界面代码在每个脚本里各有一份，
 # 夹在 "# >>> lib/xxx.sh >>>" 和 "# <<< lib/xxx.sh <<<" 两行之间。这里用 lib/ 的最新内容替换它们。
 synced=0
-for lib in lib/*.sh; do
+mkdir -p "$stage/Debian" "$stage/update-motd"
+for f in menu.sh "${files[@]}"; do cp -p -- "$f" "$stage/$f"; done
+for lib in lib/{menu,ui}.sh; do
   start="# >>> $lib >>>"
   end="# <<< $lib <<<"
   [[ $(head -n 1 "$lib") == "$start" && $(tail -n 1 "$lib") == "$end" ]] \
     || die "$lib 的第一行和最后一行必须是 $start / $end"
-  for f in menu.sh Debian/*.sh ssh-check.sh; do
-    grep -qxF "$start" "$f" || continue
-    grep -qxF "$end" "$f" || die "$f 里有 $start 但没有 $end"
-    awk -v lib="$lib" -v start="$start" -v end="$end" '
-      $0 == start { while ((getline l < lib) > 0) print l; close(lib); skip = 1; next }
-      skip && $0 == end { skip = 0; next }
+  for f in menu.sh "${files[@]}"; do
+    [[ $f == *.sh ]] || continue
+    # 两个标记一起丢失时，旧副本仍可能通过语法检查。
+    required=1
+    case "$lib:$f" in
+      lib/menu.sh:Debian/golong.sh|lib/menu.sh:Debian/hostname.sh|lib/menu.sh:Debian/q.sh|lib/menu.sh:ssh-check.sh) required=0 ;;
+    esac
+    awk -v lib="$lib" -v start="$start" -v end="$end" -v required="$required" '
+      $0 == start {
+        if (++seen > 1) exit 1
+        while ((rc = getline l < lib) > 0) print l
+        if (rc < 0) exit 1
+        close(lib); skip = 1; next
+      }
+      $0 == end { if (!skip) exit 1; skip = 0; next }
       !skip { print }
-    ' "$f" > "$f.sync"
-    if cmp -s "$f.sync" "$f"; then
-      rm -f "$f.sync"
-    else
-      cat "$f.sync" > "$f"   # 用 cat 写回，保留原文件的权限
-      rm -f "$f.sync"
-      bash -n "$f" || die "同步 $lib 后 $f 有语法错误"
-      echo "已同步 $lib -> $f"
+      END { if (skip || (required && !seen)) exit 1 }
+    ' "$stage/$f" > "$stage/sync" || die "$f 中 $lib 标记异常或读取失败"
+    if ! cmp -s "$stage/sync" "$stage/$f"; then
+      bash -n "$stage/sync" || die "同步 $lib 后 $f 有语法错误"
+      cat "$stage/sync" > "$stage/$f"
       synced=$(( synced + 1 ))
     fi
   done
 done
-echo "公共代码同步完成：更新了 $synced 处"
 
-# ---- 第二步：生成整合版 ----
-files=(Debian/* ssh-check.sh update-motd/*)
-(( ${#files[@]} )) || die "没有找到任何子脚本"
-
-for f in "${files[@]}"; do
-  [[ -f $f ]] || die "不是普通文件：$f"
-  # 文件里如果正好有一行等于结束标记，here-document 会提前结束
-  ! grep -qxF "$DELIM" "$f" || die "$f 中包含结束标记 $DELIM，请换一个标记"
-  ! grep -q $'\r' "$f" || die "$f 是 Windows 换行（CRLF），请先转换成 LF"
-done
-
-tmp="$OUT.tmp"
-{
+# ---- 第二步：在临时目录里生成整合版，检查通过后才替换仓库文件 ----
+tmp="$stage/$OUT"
+(
+  cd "$stage"
+  for f in "${files[@]}"; do
+    ! grep -qxF "$DELIM" "$f" || die "$f 中包含结束标记 $DELIM，请换一个标记"
+  done
   head -n 1 menu.sh
   echo "#"
   echo "# ============================================================================="
@@ -77,6 +92,7 @@ tmp="$OUT.tmp"
   # menu.sh 标记行之前的部分（去掉第一行 shebang）
   sed -n "2,/^${MARKER}\$/p" menu.sh | sed '$d'
 
+  echo 'BUNDLED=1'
   echo "# ---- 以下为内置子脚本（共 ${#files[@]} 个） ----"
   for f in "${files[@]}"; do
     printf '%s() {\ncat <<'"'"'%s'"'"'\n' "payload_${f//[^A-Za-z0-9]/_}" "$DELIM"
@@ -86,11 +102,19 @@ tmp="$OUT.tmp"
     printf '%s\n}\n\n' "$DELIM"
   done
 
+  echo '# @@LT_PAYLOADS_END@@'
   # menu.sh 标记行之后的部分
   sed "1,/^${MARKER}\$/d" menu.sh
-} > "$tmp"
+) > "$tmp"
 
-bash -n "$tmp" || { rm -f "$tmp"; die "生成的文件有语法错误"; }
-mv -f "$tmp" "$OUT"
-chmod +x "$OUT"
+bash -n "$tmp" || die "生成的文件有语法错误"
+chmod +x "$tmp"
+for f in menu.sh "${files[@]}"; do
+  if ! cmp -s "$stage/$f" "$f"; then
+    mv -fT -- "$stage/$f" "$f"
+    echo "已同步 $f"
+  fi
+done
+echo "公共代码同步完成：更新了 $synced 处"
+mv -fT -- "$tmp" "$OUT"
 echo "已生成 $OUT：内置 ${#files[@]} 个子脚本，$(wc -c < "$OUT") 字节"

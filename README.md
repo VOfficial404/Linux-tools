@@ -18,10 +18,10 @@
 curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/linux-tools.sh -o linux-tools.sh && sudo bash linux-tools.sh
 ```
 
-在线版（只下载菜单，用到哪个功能再下载对应的脚本，每次都是最新版）：
+在线版在可信的空目录中下载菜单，选中功能时再获取对应脚本。`menu.sh` 会优先读取同目录中的项目文件。要避免本地同名文件影响，请使用上面的整合版。
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/menu.sh)
+curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/menu.sh -o menu.sh && sudo bash menu.sh
 ```
 
 克隆仓库（先看代码或自己修改，运行时直接用本地文件）：
@@ -39,6 +39,12 @@ git clone https://github.com/VOfficial404/Linux-tools.git && cd Linux-tools && s
 - **第三方脚本**（每次从上游下载原样运行）：TcpQuality、NodeQuality、流媒体解锁检测、DD 重装（InstallNET / reinstall）
 
 每一项的细节、单独运行子脚本的方法、常见问题和构建说明见 **[使用说明](docs/README.md)**。
+
+## 开发与检查
+
+修改源码后，在仓库根目录运行 `bash build.sh` 同步公共代码并生成整合版。运行 `bash tests/check.sh` 检查脚本语法、失败处理和打包一致性。两步都不需要 root。
+
+维护者可以从[交接文档](agent.md)查找源码入口、复验和回退步骤。部署前请阅读[项目审查记录](docs/REVIEW.md)，特别留意第三方脚本来源、Swap 调整和远程 SSH 配置变更。
 
 ## 声明
 

@@ -6,7 +6,7 @@
 # Debian / Ubuntu 会把补丁移植回旧版本号，所以先按发行版的软件包版本判断。
 #
 # 返回码（与旧版保持一致）：
-#   0 = 不受影响   1 = 受影响   2 = 未找到 sshd/ssh   3 = 无法解析版本号
+#   0 = 不受影响   1 = 受影响   2 = 未找到 sshd   3 = 无法判断版本
 
 # >>> lib/ui.sh >>>
 # 终端外观与提问（由 build.sh 从 lib/ui.sh 同步到各脚本，要修改请改 lib/ui.sh 再运行 bash build.sh）。
@@ -83,7 +83,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -253,45 +254,51 @@ declare -A FIXED_PKG=(
   [ubuntu:noble]="1:9.6p1-3ubuntu13.3"
 )
 
-# 1) 发行版软件包版本（有补丁移植信息，最准确）
-if [ -r /etc/os-release ] && command -v dpkg-query >/dev/null 2>&1; then
-  distro=$( . /etc/os-release; echo "${ID:-}:${VERSION_CODENAME:-}" )
-  pkg_ver=$(dpkg-query -W -f='${Version}' openssh-server 2>/dev/null)
+find_sshd() {
+  command -v sshd 2>/dev/null || { [[ -x /usr/sbin/sshd ]] && echo /usr/sbin/sshd; }
+}
+
+check_sshd() {
+  local distro=$1 fixed pkg pkg_ver sshd_bin version_str major minor v
   fixed=${FIXED_PKG[$distro]:-}
-  if [ -n "$pkg_ver" ] && [ -n "$fixed" ]; then
-    if dpkg --compare-versions "$pkg_ver" lt "$fixed"; then
+  if [[ -n $fixed ]] && pkg=$(dpkg-query -W -f='${Status}\t${Version}' openssh-server 2>/dev/null) &&
+     [[ $pkg == *' ok installed'$'\t'?* ]]; then
+    pkg_ver=${pkg#*$'\t'}
+    if dpkg --compare-versions "$pkg_ver" ge "$fixed"; then
+      result on "不受影响：已安装 openssh-server $pkg_ver（$distro 已包含修复）"
+      return 0
+    elif [[ $? == 1 ]]; then
       result danger "受影响：openssh-server $pkg_ver（$distro 的修复版本为 $fixed），请执行 apt update && apt install openssh-server"
-      exit 1
+      return 1
     fi
-    result on "不受影响：openssh-server $pkg_ver（$distro 已包含修复）"
-    exit 0
+    result warn "无法比较 openssh-server 版本：$pkg_ver"
+    return 3
   fi
-fi
 
-# 2) 退回按上游版本号判断；优先看服务端 sshd，没有再看 ssh 客户端
-sshd_bin=$(command -v sshd 2>/dev/null || true)
-[ -z "$sshd_bin" ] && [ -x /usr/sbin/sshd ] && sshd_bin=/usr/sbin/sshd
-if [ -n "$sshd_bin" ]; then
+  if ! sshd_bin=$(find_sshd) || [[ -z $sshd_bin ]]; then
+    result warn "未找到 sshd，无法用 SSH 客户端版本判断服务端"
+    return 2
+  fi
   # 旧版 sshd 不认识 -V，但会在用法说明的第一行打印版本号
-  version_str=$("$sshd_bin" -V 2>&1)
-elif command -v ssh >/dev/null 2>&1; then
-  version_str=$(ssh -V 2>&1)
-else
-  result warn "未找到 sshd 或 ssh"
-  exit 2
-fi
+  version_str=$("$sshd_bin" -V 2>&1) || true
+  if [[ ! $version_str =~ OpenSSH_([0-9]+)\.([0-9]+) ]]; then
+    result warn "无法解析版本号：$version_str"
+    return 3
+  fi
+  major=${BASH_REMATCH[1]}
+  minor=${BASH_REMATCH[2]}
+  v=$(( major * 100 + minor ))
 
-if [[ ! $version_str =~ OpenSSH_([0-9]+)\.([0-9]+) ]]; then
-  result warn "无法解析版本号：$version_str"
-  exit 3
-fi
-major=${BASH_REMATCH[1]}
-minor=${BASH_REMATCH[2]}
-v=$(( major * 100 + minor ))
+  if (( v < 404 || (v >= 805 && v < 908) )); then
+    result danger "受影响：OpenSSH $major.$minor（若发行版已移植补丁，这可能是误报）"
+    return 1
+  fi
+  result on "不受影响：OpenSSH $major.$minor"
+  return 0
+}
 
-if (( v < 404 || (v >= 805 && v < 908) )); then
-  result danger "受影响：OpenSSH $major.$minor（若发行版已移植补丁，这可能是误报）"
-  exit 1
+distro=:
+if [[ -r /etc/os-release ]]; then
+  distro=$( . /etc/os-release; echo "${ID:-}:${VERSION_CODENAME:-}" )
 fi
-result on "不受影响：OpenSSH $major.$minor"
-exit 0
+check_sshd "$distro"

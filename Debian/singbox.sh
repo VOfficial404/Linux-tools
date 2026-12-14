@@ -112,7 +112,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -583,25 +584,33 @@ install_singbox() {
     command -v openssl >/dev/null 2>&1 || missing+=(openssl)
     if (( ${#missing[@]} )); then
         step "安装依赖：${missing[*]} ..."
-        { apt_get update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
+        { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
     fi
 
     step "配置 sing-box 官方软件源..."
-    install -d -m 755 /etc/apt/keyrings
-    tmp=$(mktemp) || return 1
+    install -d -m 755 /etc/apt/keyrings || return 1
+    tmp=$(mktemp "$KEYRING.XXXXXXXX") || return 1
     if ! curl -fsSL "$GPG_KEY_URL" -o "$tmp" || ! gpg --show-keys "$tmp" >/dev/null 2>&1; then
         rm -f -- "$tmp"
         warn "下载或校验签名密钥失败：$GPG_KEY_URL"
         return 1
     fi
-    install -m 644 "$tmp" "$KEYRING"
-    rm -f -- "$tmp"
-    printf 'deb [arch=%s signed-by=%s] https://deb.sagernet.org/ * *\n' \
-        "$(dpkg --print-architecture)" "$KEYRING" > "$SOURCE_LIST"
-    chmod 644 "$SOURCE_LIST"
+    if ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$KEYRING"; then
+        rm -f -- "$tmp"
+        warn "安装签名密钥失败：$KEYRING"
+        return 1
+    fi
+    tmp=$(mktemp "$SOURCE_LIST.XXXXXXXX") || return 1
+    if ! printf 'deb [arch=%s signed-by=%s] https://deb.sagernet.org/ * *\n' \
+        "$(dpkg --print-architecture)" "$KEYRING" > "$tmp" ||
+       ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$SOURCE_LIST"; then
+        rm -f -- "$tmp"
+        warn "写入软件源失败：$SOURCE_LIST"
+        return 1
+    fi
 
     step "安装 sing-box..."
-    apt_get update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
+    apt_get -o APT::Update::Error-Mode=any update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
     apt_get install -y sing-box || { warn "sing-box 安装失败"; return 1; }
     hash -r
     sb_installed || { warn "安装后找不到 sing-box 命令"; return 1; }
@@ -710,9 +719,9 @@ configure() {
                     short_id: [$id]
                 }
             }
-        }]' <<<"$ib")
+        }]' <<<"$ib") || return 1
         ci=$(jq --arg p "$rp" --arg w "$rpw" --arg s "$rsni" --arg pk "$pub" --arg id "$sid" \
-            '. + {reality: {port: $p, pwd: $w, sni: $s, pk: $pk, id: $id}}' <<<"$ci")
+            '. + {reality: {port: $p, pwd: $w, sni: $s, pk: $pk, id: $id}}' <<<"$ci") || return 1
     fi
 
     if [[ $mode == 2 || $mode == 3 ]]; then
@@ -735,38 +744,61 @@ configure() {
                 certificate_path: $cert,
                 key_path: $key
             }
-        }]' <<<"$ib")
+        }]' <<<"$ib") || return 1
         ci=$(jq --arg p "$ap" --arg w "$apw" --arg s "$asni" \
-            '. + {anytls: {port: $p, pwd: $w, sni: $s}}' <<<"$ci")
+            '. + {anytls: {port: $p, pwd: $w, sni: $s}}' <<<"$ci") || return 1
     fi
 
     # ---- 写入配置：先备份，检查不通过就恢复 ---------------------------------
     printf '\n'
     step "写入配置并检查..."
-    install -d -m 755 "$SB_DIR"
+    local tmp
+    install -d -m 755 "$SB_DIR" || return 1
+    if [[ -L $CONFIG_FILE ]]; then
+        warn "配置文件是符号链接，请先手动检查 $CONFIG_FILE"
+        return 1
+    fi
     if [[ -f $CONFIG_FILE ]]; then
         bak="$CONFIG_FILE.bak"
-        cp -a "$CONFIG_FILE" "$bak"
+        tmp=$(mktemp "$bak.XXXXXXXX") || return 1
+        if ! cp -aT -- "$CONFIG_FILE" "$tmp" || ! mv -fT -- "$tmp" "$bak"; then
+            rm -f -- "$tmp"
+            warn "备份配置失败，未替换配置文件。"
+            return 1
+        fi
     fi
-    jq -n --argjson ib "$ib" '{log: {level: "info", timestamp: true}, inbounds: $ib}' > "$CONFIG_FILE"
-    protect "$CONFIG_FILE"
+    tmp=$(mktemp "$CONFIG_FILE.XXXXXXXX") || return 1
+    if ! jq -n --argjson ib "$ib" '{log: {level: "info", timestamp: true}, inbounds: $ib}' > "$tmp" ||
+       ! protect "$tmp" || ! mv -fT -- "$tmp" "$CONFIG_FILE"; then
+        rm -f -- "$tmp"
+        warn "写入配置失败，未替换配置文件。"
+        return 1
+    fi
 
     # 官方服务用 -C /etc/sing-box 运行，目录里所有 .json 都会合并加载，这里按同样方式检查
     others=$(find "$SB_DIR" -maxdepth 1 -name '*.json' ! -name config.json 2>/dev/null)
     [[ -n $others ]] && warn "$SB_DIR 里还有其他 .json 文件，sing-box 会一起加载：$(tr '\n' ' ' <<<"$others")"
     if ! out=$(sing-box check -C "$SB_DIR" 2>&1); then
-        warn "sing-box check 未通过，已恢复原配置，服务没有重启："
+        warn "sing-box check 未通过，服务没有重启。"
         printf '%s\n' "$out" >&2
-        if [[ -n $bak ]]; then mv -f "$bak" "$CONFIG_FILE"; else rm -f -- "$CONFIG_FILE"; fi
+        if [[ -n $bak ]]; then
+            mv -fT -- "$bak" "$CONFIG_FILE" || warn "恢复配置失败，请检查 $bak"
+        else
+            rm -f -- "$CONFIG_FILE" || warn "清理失败，请检查 $CONFIG_FILE"
+        fi
         return 1
     fi
 
-    printf '%s\n' "$ci" > "$INFO_FILE"
-    chmod 600 "$INFO_FILE"
+    tmp=$(mktemp "$INFO_FILE.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$ci" > "$tmp" || ! mv -fT -- "$tmp" "$INFO_FILE"; then
+        rm -f -- "$tmp"
+        warn "保存节点信息失败，服务没有重启。"
+        return 1
+    fi
     [[ -n $bak ]] && info " 上一次的配置备份在 $bak"
 
-    systemctl enable "$SERVICE" >/dev/null 2>&1
-    systemctl restart "$SERVICE"
+    systemctl enable "$SERVICE" >/dev/null 2>&1 || warn "设置开机启动失败"
+    systemctl restart "$SERVICE" || { warn "sing-box 重启失败，请检查配置和服务日志。"; return 1; }
     sleep 1
     if ! systemctl is-active --quiet "$SERVICE"; then
         warn "sing-box 启动失败，最近的日志："

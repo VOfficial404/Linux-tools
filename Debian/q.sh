@@ -89,7 +89,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -252,7 +253,7 @@ check_deps() {
   command -v gpg  &> /dev/null || missing+=(gpg)
   if (( ${#missing[@]} )); then
     step "正在安装依赖项: ${missing[*]} ..."
-    apt-get update -qq
+    apt-get -o APT::Update::Error-Mode=any update -qq
     apt-get install -y -qq "${missing[@]}"
   fi
 }
@@ -278,7 +279,9 @@ import_gpg_key() {
   step "下载并验证 GPG 密钥 ..."
   # 全局变量 + EXIT trap：任何一步失败退出时都能删掉临时文件
   temp_key=$(mktemp)
-  trap 'rm -f "$temp_key"' EXIT
+  temp_ring=''
+  temp_list=''
+  trap 'rm -f -- "$temp_key" "$temp_ring" "$temp_list"' EXIT
 
   # 下载密钥并验证状态码
   if ! curl -fsSL "$GPG_KEY_URL" -o "$temp_key"; then
@@ -291,22 +294,27 @@ import_gpg_key() {
   fi
 
   # 转换并安装密钥
-  gpg --dearmor --yes -o "$GPG_KEY_PATH" "$temp_key"
-  chmod 644 "$GPG_KEY_PATH"
+  temp_ring=$(mktemp "$GPG_KEY_PATH.XXXXXXXX")
+  gpg --dearmor --yes -o "$temp_ring" "$temp_key"
+  gpg --show-keys "$temp_ring" >/dev/null 2>&1 || die "转换后的密钥无效"
+  chmod 644 "$temp_ring"
+  mv -fT -- "$temp_ring" "$GPG_KEY_PATH"
 }
 
 # 添加软件源
 add_repository() {
   step "添加软件源 ..."
-  echo "$REPO_ENTRY" > "$SOURCE_LIST_PATH"
-  chmod 644 "$SOURCE_LIST_PATH"
+  temp_list=$(mktemp "$SOURCE_LIST_PATH.XXXXXXXX")
+  printf '%s\n' "$REPO_ENTRY" > "$temp_list"
+  chmod 644 "$temp_list"
+  mv -fT -- "$temp_list" "$SOURCE_LIST_PATH"
   info "   ${DIM}$REPO_ENTRY$NC"
 }
 
 # 安装软件包
 install_package() {
   step "更新软件包列表 ..."
-  apt-get update -qq
+  apt-get -o APT::Update::Error-Mode=any update -qq
 
   step "安装 q ..."
   if ! apt-get install -y -qq q; then

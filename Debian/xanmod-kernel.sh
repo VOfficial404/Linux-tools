@@ -84,7 +84,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -523,7 +524,7 @@ DEBIAN_CODENAME="${VERSION_CODENAME:-}"
 if [ -z "$DEBIAN_CODENAME" ]; then
   if ! command -v lsb_release &> /dev/null; then
     log_warn "lsb_release 未安装，正在安装..."
-    apt-get update -qq
+    apt-get -o APT::Update::Error-Mode=any update -qq
     apt-get install -y lsb-release
   fi
   DEBIAN_CODENAME=$(lsb_release -sc)
@@ -643,7 +644,7 @@ fi
 
 # 更新系统并安装依赖
 log_info "更新软件包列表..."
-apt-get update -y
+apt-get -o APT::Update::Error-Mode=any update -y
 
 log_info "安装必要依赖..."
 apt-get install -y --no-install-recommends \
@@ -677,7 +678,7 @@ if ! wget -qO - https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o "$tem
 fi
 
 # 验证密钥有效性
-if ! gpg --no-default-keyring --keyring "$temp_key" --list-keys &> /dev/null; then
+if ! gpg --show-keys --with-colons "$temp_key" 2>/dev/null | grep '^pub:' >/dev/null; then
   log_error "无效的 GPG 密钥格式"
   exit 1
 fi
@@ -694,7 +695,7 @@ echo "deb [signed-by=$keyring_path] http://deb.xanmod.org $DEBIAN_CODENAME main"
 info "   ${DIM}$(cat "$sources_list")$NC"
 
 log_info "更新软件包列表..."
-apt-get update
+apt-get -o APT::Update::Error-Mode=any update
 
 # 并非每个分支都提供所有级别（例如 x64v4 已停止单独构建），
 # 依次尝试 本级别 -> 更低级别 -> LTS，选第一个软件源里真实存在的包
@@ -738,7 +739,10 @@ log_info "正在应用网络优化配置..."
 
 sysctl_conf="/etc/sysctl.d/99-xanmod-optimizations.conf"
 
-cat > "$sysctl_conf" <<'EOF'
+if [[ -e $sysctl_conf || -L $sysctl_conf ]]; then
+  log_warn "已保留现有配置 $sysctl_conf，跳过写入和加载。"
+else
+  cat > "$sysctl_conf" <<'EOF'
 # XanMod 网络优化配置
 
 # TCP BBR 拥塞控制算法
@@ -789,11 +793,12 @@ vm.swappiness = 60
 vm.vfs_cache_pressure = 50
 EOF
 
-# 应用配置。当前还在旧内核上，个别参数可能暂不支持，失败不应中断脚本，重启后会自动生效
-if sysctl -p "$sysctl_conf" >/dev/null; then
-  log_ok "网络优化配置已应用"
-else
-  log_warn "部分参数在当前内核上未能应用，重启进入 XanMod 内核后会自动生效"
+  # 应用配置。当前还在旧内核上，个别参数可能暂不支持，失败不应中断脚本，重启后会自动生效
+  if sysctl -p "$sysctl_conf" >/dev/null; then
+    log_ok "网络优化配置已应用"
+  else
+    log_warn "部分参数在当前内核上未能应用，重启进入 XanMod 内核后会自动生效"
+  fi
 fi
 
 # 显示已安装的内核

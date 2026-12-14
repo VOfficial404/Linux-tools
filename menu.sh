@@ -16,10 +16,7 @@
 # 把仓库里的各个脚本集中到一个交互式菜单里。
 # 子脚本仍然各自独立，也可以单独运行；本脚本只负责询问参数、调用和汇报结果。
 #
-# 子脚本按以下顺序查找，用到哪个才取哪个：
-#   1. 本地仓库：menu.sh 旁边的 Debian/、update-motd/ 等目录
-#   2. 整合版内置：由 build.sh 生成的 linux-tools.sh 里自带的副本
-#   3. 在线下载：从 GitHub 仓库（LT_REPO_RAW）下载到临时目录，退出时删除
+# 整合版只用内置副本。menu.sh 优先用同目录的仓库文件，缺少时通过 HTTPS 下载。
 # 本文件是在线版（方案二）；整合版（方案一）linux-tools.sh 由 build.sh 从本文件生成，不要直接改整合版。
 
 set -uo pipefail
@@ -56,6 +53,8 @@ REINSTALL_URL="https://raw.githubusercontent.com/bin456789/reinstall/main/reinst
 REINSTALL_URL_CN="https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh"
 INSTALLNET_DEFAULT_PW="LeitboGi0ro"
 
+BUNDLED=0  # build.sh 在嵌入子脚本时置为 1
+MOTD_FILE="/etc/motd"
 MOTD_DIR="/etc/update-motd.d"
 MOTD_BACKUP="/etc/motd.bak-linux-tools"
 
@@ -160,7 +159,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -597,17 +597,17 @@ menu_plain() {
 # <<< lib/menu.sh <<<
 
 # -----------------------------------------------------------------------------
-# 取子脚本：本地仓库 -> 整合版内置 -> 在线下载
+# 取子脚本：整合版只用内置副本，独立菜单优先读本地文件
 # -----------------------------------------------------------------------------
 # 整合版里每个文件对应一个函数，如 Debian/clear.sh -> payload_Debian_clear_sh
 payload_fn() { printf 'payload_%s' "${1//[^A-Za-z0-9]/_}"; }
 
 # 当前用的是哪种来源（显示在菜单顶部）
 script_source() {
-    if [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then
-        printf '本地仓库 %s' "$BASE_DIR"
-    elif declare -F "$(payload_fn "$CLEAR")" >/dev/null; then
+    if (( BUNDLED )); then
         printf '整合版内置'
+    elif [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then
+        printf '本地仓库 %s' "$BASE_DIR"
     else
         printf '在线下载 %s' "${REPO_RAW#https://}"
     fi
@@ -616,34 +616,46 @@ script_source() {
 # download <网址> <输出文件>：确认拿到的是脚本（以 #! 开头）才算成功，
 # 避免链接失效时把空文件或一张网页当脚本运行
 download() {
-    local url=$1 out=$2
+    local url=$1 out=$2 part="$2.part"
+    [[ $url == https://* ]] || { warn "仅支持 HTTPS 下载"; return 1; }
+    rm -f -- "$part" || return 1
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --max-time 60 -o "$out" "$url"
+        curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 -o "$part" -- "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 60 -O "$out" "$url"
+        # GNU Wget 的 --https-only 主要约束递归下载。回退时仅接受 HTTPS 直链。
+        wget --no-config -q --max-redirect=0 -T 60 -t 2 -O "$part" -- "$url"
     else
         warn "没有 curl 也没有 wget，无法下载"
         return 1
-    fi || return 1
-    [[ -s $out && $(head -c 2 "$out") == '#!' ]]
+    fi && [[ -s $part && $(head -c 2 "$part") == '#!' ]] &&
+        bash -n -- "$part" && mv -f -- "$part" "$out" && return 0
+    rm -f -- "$part"
+    return 1
 }
 
 # fetch_script <相对路径>：把子脚本准备好，输出它的完整路径
 fetch_script() {
     local rel=$1 out="$WORK_DIR/$1" fn name
+    if (( BUNDLED )); then
+        fn=$(payload_fn "$rel")
+        declare -F "$fn" >/dev/null || { warn "整合版缺少 $rel，请重新构建"; return 1; }
+        if [[ ! -s $out ]]; then
+            mkdir -p -- "$(dirname "$out")" && "$fn" >"$out.part" &&
+                [[ -s $out.part ]] && mv -f -- "$out.part" "$out" || {
+                rm -f -- "$out.part"
+                warn "无法写入内置脚本 $rel"
+                return 1
+            }
+        fi
+        printf '%s' "$out"
+        return
+    fi
     if [[ -n $BASE_DIR && -f $BASE_DIR/$rel ]]; then
         printf '%s' "$BASE_DIR/$rel"
         return
     fi
     [[ -s $out ]] && { printf '%s' "$out"; return; }   # 本次运行已经取过
-    mkdir -p "$(dirname "$out")"
-
-    fn=$(payload_fn "$rel")
-    if declare -F "$fn" >/dev/null; then
-        "$fn" >"$out"
-        printf '%s' "$out"
-        return
-    fi
+    mkdir -p -- "$(dirname "$out")" || return 1
 
     printf ' %s下载 %s ...%s\n' "$DIM" "$rel" "$NC" >&2
     if download "$REPO_RAW/$rel" "$out"; then
@@ -795,7 +807,7 @@ status_go() {
 # 手动安装时常用小写的 20-dsh-32，所以大小写都要认
 installed_logo() {
     local f
-    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]*; do
+    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
         [[ -f $f ]] && { printf '%s' "${f##*/}"; return; }
     done
 }
@@ -946,8 +958,8 @@ do_ssh_check() {
     case $rc in
         0) ok "结论：不受 regreSSHion 影响。" ;;
         1) printf '%s%s 结论：受影响，请尽快升级 openssh-server：apt update && apt install openssh-server%s\n' "$RED" "$G_ERR" "$NC" ;;
-        2) info " 结论：系统里没有 sshd / ssh，无需处理。" ;;
-        3) info " 结论：无法识别 OpenSSH 版本，请手动执行 sshd -V 查看。" ;;
+        2) warn "未找到 sshd，无法判断服务端状态。" ;;
+        3) warn "无法确认服务端版本，请检查 openssh-server 软件包和 sshd -V 输出。" ;;
     esac
     pause
 }
@@ -986,8 +998,28 @@ do_go() {
 }
 
 # ---- 登录面板 motd -----------------------------------------------------------
-# 删除所有已安装的 logo，大小写两种文件名都删
-remove_logos() { rm -f -- "$MOTD_DIR"/20-[Dd][Ss][Hh]*; }
+# 只处理工具支持的四种文件名，保留自定义面板和备份。
+remove_logos() {
+    local file keep=${1:-}
+    for file in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
+        [[ $file == "$keep" || ( -n $keep && $file -ef $keep ) ]] && continue
+        rm -f -- "$file" || { warn "删除 $file 失败"; return 1; }
+    done
+    return 0
+}
+
+# 先在同一文件系统写完，再替换，避免安装失败时丢失原面板。
+motd_install_file() {
+    local src=$1 dest=$2 tmp
+    mkdir -p -- "$MOTD_DIR" && tmp=$(mktemp "$MOTD_DIR/.linux-tools.XXXXXX") || {
+        warn "无法在 $MOTD_DIR 创建临时文件"; return 1
+    }
+    if ! install -m 0755 -- "$src" "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
+        rm -f -- "$tmp"
+        warn "安装 $dest 失败"
+        return 1
+    fi
+}
 
 motd_install_logo() {
     local logos=(20-DSH 20-DSH-32 20-DSH-mono 20-DSH-mono-32) f src
@@ -1005,8 +1037,7 @@ motd_install_logo() {
         [1-4]) f=${logos[MENU_CHOICE - 1]} ;;
         5)
             page "登录面板 $G_ARROW logo"
-            remove_logos
-            ok "已删除 logo"
+            remove_logos && ok "已删除 logo"
             pause; return ;;
         *) return ;;
     esac
@@ -1018,11 +1049,7 @@ motd_install_logo() {
     sh "$src"
     printf '\n'
     if ask_yn "安装这个 logo 吗？" y; then
-        mkdir -p "$MOTD_DIR"
-        # 只保留一个 logo，避免登录时连续打印两个（包括以前手动装的小写 20-dsh-*）
-        remove_logos
-        install -m 0755 "$src" "$MOTD_DIR/$f"
-        ok "已安装 $MOTD_DIR/$f"
+        motd_install_file "$src" "$MOTD_DIR/$f" && remove_logos "$MOTD_DIR/$f" && ok "已安装 $MOTD_DIR/$f"
         pause
     fi
 }
@@ -1030,8 +1057,7 @@ motd_install_logo() {
 motd_install_sysinfo() {
     local src
     src=$(fetch_script update-motd/25-sysinfo) || return
-    mkdir -p "$MOTD_DIR"
-    install -m 0755 "$src" "$MOTD_DIR/25-sysinfo"
+    motd_install_file "$src" "$MOTD_DIR/25-sysinfo" || return 1
     ok "已安装 $MOTD_DIR/25-sysinfo"
     if ! command -v last >/dev/null 2>&1; then
         warn "没有 last 命令，面板里的登录记录会显示为空。Debian 13 可执行：apt install wtmpdb libpam-wtmpdb"
@@ -1040,14 +1066,30 @@ motd_install_sysinfo() {
 
 # Debian 默认会在登录时打印 uname 一行（10-uname）和 /etc/motd 里的免责声明
 motd_hide_default() {
-    local done=0
-    if [[ -f $MOTD_DIR/10-uname && -x $MOTD_DIR/10-uname ]]; then
-        chmod -x "$MOTD_DIR/10-uname" && ok "已停用 $MOTD_DIR/10-uname" && done=1
+    local done=0 tmp
+    if [[ -L $MOTD_FILE || -L $MOTD_BACKUP ]]; then
+        warn "登录信息或备份为符号链接，请手动处理。"; return 1
     fi
-    if [[ -s /etc/motd ]]; then
-        [[ -e $MOTD_BACKUP ]] || cp -a /etc/motd "$MOTD_BACKUP"
-        : > /etc/motd
-        ok "已清空 /etc/motd（原内容备份在 $MOTD_BACKUP）"
+    if [[ -s $MOTD_FILE ]]; then
+        [[ -f $MOTD_FILE ]] || { warn "$MOTD_FILE 不是普通文件"; return 1; }
+        if [[ ! -e $MOTD_BACKUP ]]; then
+            tmp=$(mktemp "$MOTD_BACKUP.XXXXXX") || return 1
+            if ! cp -a -- "$MOTD_FILE" "$tmp" || ! mv -nT -- "$tmp" "$MOTD_BACKUP"; then
+                rm -f -- "$tmp"
+                warn "备份失败，已保留 $MOTD_FILE"; return 1
+            fi
+            rm -f -- "$tmp"
+        fi
+        if [[ ! -f $MOTD_BACKUP || $MOTD_FILE -ef $MOTD_BACKUP ]] || ! cmp -s -- "$MOTD_FILE" "$MOTD_BACKUP"; then
+            warn "备份与当前内容不一致或不是独立文件，已保留 $MOTD_FILE"; return 1
+        fi
+        : > "$MOTD_FILE" || { warn "清空 $MOTD_FILE 失败"; return 1; }
+        ok "已清空 $MOTD_FILE（原内容备份在 $MOTD_BACKUP）"
+        done=1
+    fi
+    if [[ -f $MOTD_DIR/10-uname && -x $MOTD_DIR/10-uname ]]; then
+        chmod -x "$MOTD_DIR/10-uname" || { warn "停用 10-uname 失败"; return 1; }
+        ok "已停用 $MOTD_DIR/10-uname"
         done=1
     fi
     (( done )) || info " 默认内容已经是隐藏状态，不需要修改。"
@@ -1058,18 +1100,22 @@ motd_preview() {
     if command -v run-parts >/dev/null 2>&1 && [[ -d $MOTD_DIR ]]; then
         run-parts "$MOTD_DIR"
     fi
-    [[ -s /etc/motd ]] && cat /etc/motd
+    [[ -s $MOTD_FILE ]] && cat "$MOTD_FILE"
     run_banner "结束"
 }
 
 motd_uninstall() {
     ask_yn "删除本工具安装的 logo 和系统信息面板，并恢复 Debian 默认内容？" n || return
-    remove_logos
-    rm -f -- "$MOTD_DIR/25-sysinfo"
-    [[ -f $MOTD_DIR/10-uname ]] && chmod +x "$MOTD_DIR/10-uname"
-    if [[ -f $MOTD_BACKUP ]]; then
-        mv -f "$MOTD_BACKUP" /etc/motd
+    if [[ -e $MOTD_BACKUP || -L $MOTD_BACKUP ]]; then
+        if [[ ! -f $MOTD_BACKUP || -L $MOTD_BACKUP || -L $MOTD_FILE || -s $MOTD_FILE ]]; then
+            warn "备份异常或登录信息已更改，请手动检查 $MOTD_FILE 和 $MOTD_BACKUP，已取消卸载。"
+            return 1
+        fi
+        mv -fT -- "$MOTD_BACKUP" "$MOTD_FILE" || { warn "恢复登录信息失败"; return 1; }
     fi
+    remove_logos || return 1
+    rm -f -- "$MOTD_DIR/25-sysinfo" || return 1
+    if [[ -f $MOTD_DIR/10-uname ]]; then chmod +x "$MOTD_DIR/10-uname" || return 1; fi
     ok "已卸载登录面板"
 }
 
@@ -1109,7 +1155,7 @@ do_motd() {
 fetch_remote() {
     local name=$1 out="$WORK_DIR/thirdparty/$1" url
     shift
-    mkdir -p "$WORK_DIR/thirdparty"
+    mkdir -p -- "$WORK_DIR/thirdparty" || return 1
     for url in "$@"; do
         printf ' %s下载 %s ...%s\n' "$DIM" "$url" "$NC" >&2
         download "$url" "$out" && { printf '%s' "$out"; return; }
@@ -1171,7 +1217,7 @@ ask_port() {
     local p
     while true; do
         p=$(ask_value "$1" 22 '^[0-9]{1,5}$')
-        (( p >= 1 && p <= 65535 )) && { printf '%s' "$p"; return; }
+        (( 10#$p >= 1 && 10#$p <= 65535 )) && { printf '%s' "$((10#$p))"; return; }
         printf '   %s端口范围是 1-65535。%s\n' "$RED" "$NC" >&2
     done
 }
@@ -1398,8 +1444,10 @@ dd_confirm() {
     printf '\n'
     info " ${DIM}开始前请确认：数据已经备份；会用服务商的 VNC / 控制台（网络配置不对时只能从那里救）。$NC"
     printf '\n'
-    name=$(hostname 2>/dev/null)
-    name=${name:-yes}
+    if ! name=$(hostname 2>/dev/null) || [[ -z $name ]]; then
+        warn "无法获取主机名，已取消重装。"
+        return 1
+    fi
     read_tty " $RED?$NC 确认重装请输入本机主机名 $BOLD$name$NC（输入别的 = 取消）: " || READ_LINE=''
     if [[ $READ_LINE != "$name" ]]; then
         info " 已取消，没有做任何修改。"

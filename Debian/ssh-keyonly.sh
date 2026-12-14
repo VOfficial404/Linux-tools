@@ -102,7 +102,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -626,19 +627,46 @@ reload_ssh() {
     warn "没有找到正在运行的 ssh 服务，配置会在 ssh 下次启动时生效。"
 }
 
+enable_keyonly() {
+    local actual
+    if [[ -n $2 ]]; then
+        if [[ -s $MAIN_CONF ]]; then
+            sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$MAIN_CONF" || return 1
+        else
+            printf '%s\n' 'Include /etc/ssh/sshd_config.d/*.conf' > "$MAIN_CONF" || return 1
+        fi
+    fi
+    "$SSHD" -t || return 1
+    load_effective
+    actual=$(eff permitrootlogin)
+    [[ -n $SSHD_T && $(eff passwordauthentication) == no &&
+       $(eff kbdinteractiveauthentication) == no && $(eff pubkeyauthentication) == yes &&
+       ${actual/without-password/prohibit-password} == "$1" ]]
+}
+
 # apply_keyonly <root 登录方式：prohibit-password | no | keep>
 apply_keyonly() {
-    local root_mode=$1 me u n total=0 out had_old=0 old=''
+    local root_mode=$1 me u n total=0 saved='' backup='' tmp
     me=$(current_user)
     load_effective
     [[ -n $SSHD_T ]] || { warn "无法读取 sshd 配置（sshd -T 失败），请先修好现有配置。"; return 1; }
+
+    # keep 也要保留旧 drop-in 本身提供的 root 设置。
+    if [[ $root_mode == keep ]]; then
+        root_mode=$(eff permitrootlogin)
+        root_mode=${root_mode/without-password/prohibit-password}
+    fi
+    case $root_mode in
+        yes|no|prohibit-password|forced-commands-only) ;;
+        *) warn "无法确定 root 登录方式，已取消。"; return 1 ;;
+    esac
 
     # ---- 防止把自己锁在外面 -------------------------------------------------
     section "各用户已配置的公钥"
     while read -r u; do
         n=$(keys_of "$u")
-        if [[ $u == root && $root_mode == no ]]; then
-            badge "off|$n 把（root 将被完全禁止登录）"
+        if [[ $u == root && ($root_mode == no || $root_mode == forced-commands-only) ]]; then
+            badge "off|$n 把（root 不能登录交互式终端）"
             kv "$u" "$BADGE" 16; info "$KV"
             continue
         fi
@@ -668,45 +696,45 @@ apply_keyonly() {
     printf '\n'
     ask_yn "确认禁止 SSH 密码登录吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
 
-    # ---- 确保 sshd_config 会读取 sshd_config.d ------------------------------
-    if ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$MAIN_CONF"; then
-        local b
-        b="$MAIN_CONF.bak.$(date +%Y%m%d_%H%M%S)"
-        cp -a "$MAIN_CONF" "$b"
-        sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$MAIN_CONF"
-        info " $MAIN_CONF 里没有 Include sshd_config.d，已加在第一行（原文件备份在 $b）"
+    # 暂存文件不匹配 *.conf，写完并设置权限后再替换。
+    mkdir -p -- "$CONF_DIR" || return 1
+    tmp=$(mktemp "$CONF.new.XXXXXXXX") || return 1
+    if ! printf '%s\n' '# 由 Linux-tools ssh-keyonly.sh 生成。' \
+        'PubkeyAuthentication yes' 'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' 'PermitEmptyPasswords no' \
+        "PermitRootLogin $root_mode" > "$tmp" || ! chmod 644 "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
     fi
-
-    # ---- 写入配置，检查不通过就撤销 -----------------------------------------
-    mkdir -p "$CONF_DIR"
-    if [[ -f $CONF ]]; then had_old=1; old=$(cat "$CONF"); fi
-    {
-        echo "# 由 Linux-tools ssh-keyonly.sh 生成。删除本文件并执行 systemctl reload ssh 即可恢复。"
-        echo "PubkeyAuthentication yes"
-        echo "PasswordAuthentication no"
-        echo "KbdInteractiveAuthentication no"
-        echo "PermitEmptyPasswords no"
-        [[ $root_mode != keep ]] && echo "PermitRootLogin $root_mode"
-    } > "$CONF"
-    chmod 644 "$CONF"
-
-    rollback() {
-        if (( had_old )); then printf '%s\n' "$old" > "$CONF"; else rm -f -- "$CONF"; fi
+    grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' "$MAIN_CONF" || {
+        if [[ $? != 1 ]] || ! backup=$(mktemp "$MAIN_CONF.bak.XXXXXXXX") ||
+           ! cp -a -- "$MAIN_CONF" "$backup"; then
+            rm -f -- "$tmp" "$backup"
+            return 1
+        fi
     }
-    if ! out=$("$SSHD" -t 2>&1); then
-        warn "sshd 配置检查失败，已撤销本次修改："
-        printf '%s\n' "$out" >&2
-        rollback
+    if [[ -e $CONF || -L $CONF ]]; then
+        if ! saved=$(mktemp "$CONF.save.XXXXXXXX") || ! mv -fT -- "$CONF" "$saved"; then
+            rm -f -- "$tmp" "$saved" "$backup"
+            return 1
+        fi
+    fi
+    if mv -fT -- "$tmp" "$CONF" && enable_keyonly "$root_mode" "$backup" && reload_ssh; then
+        [[ -z $saved ]] || rm -f -- "$saved"
+        [[ -z $backup ]] || info " 已添加 Include，主配置备份在 $backup"
+    else
+        warn "写入、校验或重载 SSH 配置失败，正在撤销修改，请保留当前会话。"
+        if [[ -n $saved ]]; then
+            mv -fT -- "$saved" "$CONF" || warn "请从 $saved 手动还原 $CONF。"
+        else
+            rm -f -- "$CONF" || warn "请手动删除 $CONF。"
+        fi
+        if [[ -n $backup ]]; then
+            mv -fT -- "$backup" "$MAIN_CONF" || warn "请从 $backup 手动还原 $MAIN_CONF。"
+        fi
+        rm -f -- "$tmp"
         return 1
     fi
-    load_effective
-    if [[ $(eff passwordauthentication) != no || $(eff kbdinteractiveauthentication) != no ]]; then
-        warn "写入后检查发现密码登录仍然开启（可能被 $MAIN_CONF 里更靠前的设置覆盖），已撤销本次修改。"
-        rollback
-        return 1
-    fi
-
-    reload_ssh || return 1
     ok "已禁止 SSH 密码登录，现在只能用密钥登录。"
     printf '\n %s%s 不要关闭当前这个 SSH 窗口！%s先另开一个终端测试：\n\n' "$RED$BOLD" "$G_WARN" "$NC"
     info "   1. 用密钥能登录"
@@ -723,10 +751,20 @@ restore_login() {
         info " 没有应用过本脚本的配置，无需恢复。"
         return 0
     fi
-    rm -f -- "$CONF"
-    prep_sshd
-    "$SSHD" -t || warn "sshd 配置检查有问题，请查看上面的输出。"
-    reload_ssh
+    # 同目录暂存，避开 *.conf，失败时原样移回。
+    local saved
+    prep_sshd || return 1
+    saved=$(mktemp "$CONF.restore.XXXXXXXX") || return 1
+    mv -fT -- "$CONF" "$saved" || { rm -f -- "$saved"; return 1; }
+    if ! "$SSHD" -t || ! reload_ssh; then
+        if mv -fT -- "$saved" "$CONF"; then
+            warn "恢复登录设置失败，已放回 $CONF，请核对服务状态。"
+        else
+            warn "恢复登录设置失败，请从 $saved 手动还原 $CONF。"
+        fi
+        return 1
+    fi
+    rm -f -- "$saved" || return 1
     ok "已删除 $CONF，恢复为系统原来的登录设置。"
     load_effective
     if [[ $(eff passwordauthentication) == no ]]; then

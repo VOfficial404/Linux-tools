@@ -100,7 +100,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -530,6 +531,8 @@ mem_mb() { awk -v k="$1:" '$1 == k { print int($2 / 1024); exit }' /proc/meminfo
 parse_size() {
     local s=${1^^}
     s=${s%B}
+    # 在 Bash 整数运算前限制有效位数，连同 G 到 M 的换算也不会溢出。
+    [[ $s =~ ^0*[0-9]{1,15}[MG]?$ ]] || return 1
     case $s in
         *G) [[ ${s%G} =~ ^[0-9]+$ ]] && echo $(( 10#${s%G} * 1024 )) ;;
         *M) [[ ${s%M} =~ ^[0-9]+$ ]] && echo $(( 10#${s%M} )) ;;
@@ -564,29 +567,50 @@ detect_container() {
 swapfile_active() { swapon --noheadings --show=NAME 2>/dev/null | grep -qxF "$SWAPFILE"; }
 
 # ---- /etc/fstab --------------------------------------------------------------
-fstab_has_swapfile() { awk -v f="$SWAPFILE" '$1 == f { found = 1 } END { exit !found }' /etc/fstab 2>/dev/null; }
+# 0 表示已有条目，1 表示没有，2 表示无法读取。
+fstab_has_swapfile() {
+    local found
+    [[ ! -L /etc/fstab && -f /etc/fstab ]] || return 2
+    found=$(awk -v f="$SWAPFILE" '$1 == f && $3 == "swap" { print 1; exit }' /etc/fstab) || return 2
+    [[ $found == 1 ]]
+}
 
 backup_fstab() {
-    [[ -f /etc/fstab ]] || return 0
     local b
-    b="/etc/fstab.bak.$(date +%Y%m%d_%H%M%S)"
-    cp -a /etc/fstab "$b" && info " 已备份 /etc/fstab -> $b"
+    [[ ! -L /etc/fstab && -f /etc/fstab ]] || return 1
+    b=$(mktemp /etc/fstab.bak."$(date +%Y%m%d_%H%M%S)".XXXXXXXX) || return 1
+    if ! cp -a /etc/fstab "$b"; then
+        rm -f -- "$b"
+        return 1
+    fi
+    info " 已备份 /etc/fstab -> $b"
 }
 
 fstab_add_swapfile() {
     fstab_has_swapfile && return 0
-    backup_fstab
-    printf '%s none swap sw 0 0\n' "$SWAPFILE" >> /etc/fstab
+    (( $? == 1 )) || return 1
+    rewrite_fstab add
 }
 
 fstab_remove_swapfile() {
-    fstab_has_swapfile || return 0
-    backup_fstab
+    fstab_has_swapfile || { [[ $? == 1 ]] && return 0; return 1; }
+    rewrite_fstab remove
+}
+
+rewrite_fstab() {
     local tmp
-    tmp=$(mktemp) || return 1
-    # 只删第一列正好是 /swapfile 的行；用 cat 写回，保留原文件的权限和属主
-    awk -v f="$SWAPFILE" '$1 != f' /etc/fstab > "$tmp" && cat "$tmp" > /etc/fstab
-    rm -f -- "$tmp"
+    backup_fstab || return 1
+    tmp=$(mktemp /etc/fstab.tmp.XXXXXXXX) || return 1
+    # 同目录保留原权限，逐行输出也会补齐缺失的末尾换行。
+    if ! cp -a /etc/fstab "$tmp" ||
+       ! awk -v f="$SWAPFILE" -v action="$1" '
+           action == "add" || $1 != f || $3 != "swap"
+           END { if (action == "add") print f " none swap sw 0 0" }
+       ' /etc/fstab > "$tmp" ||
+       ! mv -fT -- "$tmp" /etc/fstab; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -639,7 +663,15 @@ make_file() {
 
 # remove_swapfile：关闭并删除 /swapfile，同时去掉 fstab 里的那一行
 remove_swapfile() {
-    if [[ ! -e $SWAPFILE ]] && ! fstab_has_swapfile; then
+    local was_active=0
+    if [[ -L $SWAPFILE || ( -e $SWAPFILE && ! -f $SWAPFILE ) ]]; then
+        warn "$SWAPFILE 不是普通文件，拒绝删除。"
+        return 1
+    fi
+    local entry_status=0
+    fstab_has_swapfile || entry_status=$?
+    (( entry_status < 2 )) || return 1
+    if [[ ! -e $SWAPFILE && $entry_status == 1 ]]; then
         info " 没有 $SWAPFILE，无需删除。"
         if [[ -n $(swapon --noheadings --show 2>/dev/null) ]]; then
             info " 系统里的其他 swap（分区、zram 等）不是本脚本创建的，没有改动。"
@@ -658,10 +690,20 @@ remove_swapfile() {
         fi
         step "正在关闭 $SWAPFILE（里面的数据会移回内存，可能需要一点时间）..."
         swapoff "$SWAPFILE" || { warn "swapoff 失败，没有做任何修改。"; return 1; }
+        was_active=1
+    elif [[ -f $SWAPFILE && $(blkid -p -s TYPE -o value "$SWAPFILE" 2>/dev/null) != swap ]]; then
+        warn "无法确认 $SWAPFILE 是 swap 文件，拒绝删除。"
+        return 1
     fi
 
-    fstab_remove_swapfile
-    rm -f -- "$SWAPFILE"
+    if ! fstab_remove_swapfile; then
+        warn "更新 /etc/fstab 失败，保留 $SWAPFILE。"
+        if (( was_active )); then
+            swapon "$SWAPFILE" || warn "重新启用 $SWAPFILE 失败，请手动检查。"
+        fi
+        return 1
+    fi
+    rm -f -- "$SWAPFILE" || return 1
     ok "已删除 $SWAPFILE"
 }
 
@@ -693,7 +735,10 @@ add_swap() {
         return 1
     fi
 
-    if [[ -e $SWAPFILE ]] || fstab_has_swapfile; then
+    local entry_status=0
+    fstab_has_swapfile || entry_status=$?
+    (( entry_status < 2 )) || return 1
+    if [[ -e $SWAPFILE || -L $SWAPFILE || $entry_status == 0 ]]; then
         step "先删除现有的 $SWAPFILE ..."
         remove_swapfile || return 1
     fi
@@ -716,7 +761,7 @@ add_swap() {
         fi
     fi
 
-    fstab_add_swapfile
+    fstab_add_swapfile || { warn "$SWAPFILE 已启用，但写入 /etc/fstab 失败。"; return 1; }
     ok "已启用 $(human_mb "$mb") 的 $SWAPFILE，并写入 /etc/fstab，重启后自动生效。"
     swapon --show | sed "s/^/   /"
 }
@@ -726,7 +771,7 @@ add_swap() {
 # -----------------------------------------------------------------------------
 set_swappiness() {
     local v=${1:-} others
-    if [[ ! $v =~ ^[0-9]+$ ]] || (( 10#$v > 100 )); then
+    if [[ ! $v =~ ^0*[0-9]{1,3}$ ]] || (( 10#$v > 100 )); then
         warn "swappiness 必须是 0 到 100 之间的整数：$v"
         return 1
     fi

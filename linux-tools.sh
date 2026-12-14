@@ -22,10 +22,7 @@
 # 把仓库里的各个脚本集中到一个交互式菜单里。
 # 子脚本仍然各自独立，也可以单独运行；本脚本只负责询问参数、调用和汇报结果。
 #
-# 子脚本按以下顺序查找，用到哪个才取哪个：
-#   1. 本地仓库：menu.sh 旁边的 Debian/、update-motd/ 等目录
-#   2. 整合版内置：由 build.sh 生成的 linux-tools.sh 里自带的副本
-#   3. 在线下载：从 GitHub 仓库（LT_REPO_RAW）下载到临时目录，退出时删除
+# 整合版只用内置副本。menu.sh 优先用同目录的仓库文件，缺少时通过 HTTPS 下载。
 # 本文件是在线版（方案二）；整合版（方案一）linux-tools.sh 由 build.sh 从本文件生成，不要直接改整合版。
 
 set -uo pipefail
@@ -62,6 +59,8 @@ REINSTALL_URL="https://raw.githubusercontent.com/bin456789/reinstall/main/reinst
 REINSTALL_URL_CN="https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh"
 INSTALLNET_DEFAULT_PW="LeitboGi0ro"
 
+BUNDLED=0  # build.sh 在嵌入子脚本时置为 1
+MOTD_FILE="/etc/motd"
 MOTD_DIR="/etc/update-motd.d"
 MOTD_BACKUP="/etc/motd.bak-linux-tools"
 
@@ -166,7 +165,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -603,17 +603,17 @@ menu_plain() {
 # <<< lib/menu.sh <<<
 
 # -----------------------------------------------------------------------------
-# 取子脚本：本地仓库 -> 整合版内置 -> 在线下载
+# 取子脚本：整合版只用内置副本，独立菜单优先读本地文件
 # -----------------------------------------------------------------------------
 # 整合版里每个文件对应一个函数，如 Debian/clear.sh -> payload_Debian_clear_sh
 payload_fn() { printf 'payload_%s' "${1//[^A-Za-z0-9]/_}"; }
 
 # 当前用的是哪种来源（显示在菜单顶部）
 script_source() {
-    if [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then
-        printf '本地仓库 %s' "$BASE_DIR"
-    elif declare -F "$(payload_fn "$CLEAR")" >/dev/null; then
+    if (( BUNDLED )); then
         printf '整合版内置'
+    elif [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then
+        printf '本地仓库 %s' "$BASE_DIR"
     else
         printf '在线下载 %s' "${REPO_RAW#https://}"
     fi
@@ -622,34 +622,46 @@ script_source() {
 # download <网址> <输出文件>：确认拿到的是脚本（以 #! 开头）才算成功，
 # 避免链接失效时把空文件或一张网页当脚本运行
 download() {
-    local url=$1 out=$2
+    local url=$1 out=$2 part="$2.part"
+    [[ $url == https://* ]] || { warn "仅支持 HTTPS 下载"; return 1; }
+    rm -f -- "$part" || return 1
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --max-time 60 -o "$out" "$url"
+        curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 60 -o "$part" -- "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 60 -O "$out" "$url"
+        # GNU Wget 的 --https-only 主要约束递归下载。回退时仅接受 HTTPS 直链。
+        wget --no-config -q --max-redirect=0 -T 60 -t 2 -O "$part" -- "$url"
     else
         warn "没有 curl 也没有 wget，无法下载"
         return 1
-    fi || return 1
-    [[ -s $out && $(head -c 2 "$out") == '#!' ]]
+    fi && [[ -s $part && $(head -c 2 "$part") == '#!' ]] &&
+        bash -n -- "$part" && mv -f -- "$part" "$out" && return 0
+    rm -f -- "$part"
+    return 1
 }
 
 # fetch_script <相对路径>：把子脚本准备好，输出它的完整路径
 fetch_script() {
     local rel=$1 out="$WORK_DIR/$1" fn name
+    if (( BUNDLED )); then
+        fn=$(payload_fn "$rel")
+        declare -F "$fn" >/dev/null || { warn "整合版缺少 $rel，请重新构建"; return 1; }
+        if [[ ! -s $out ]]; then
+            mkdir -p -- "$(dirname "$out")" && "$fn" >"$out.part" &&
+                [[ -s $out.part ]] && mv -f -- "$out.part" "$out" || {
+                rm -f -- "$out.part"
+                warn "无法写入内置脚本 $rel"
+                return 1
+            }
+        fi
+        printf '%s' "$out"
+        return
+    fi
     if [[ -n $BASE_DIR && -f $BASE_DIR/$rel ]]; then
         printf '%s' "$BASE_DIR/$rel"
         return
     fi
     [[ -s $out ]] && { printf '%s' "$out"; return; }   # 本次运行已经取过
-    mkdir -p "$(dirname "$out")"
-
-    fn=$(payload_fn "$rel")
-    if declare -F "$fn" >/dev/null; then
-        "$fn" >"$out"
-        printf '%s' "$out"
-        return
-    fi
+    mkdir -p -- "$(dirname "$out")" || return 1
 
     printf ' %s下载 %s ...%s\n' "$DIM" "$rel" "$NC" >&2
     if download "$REPO_RAW/$rel" "$out"; then
@@ -801,7 +813,7 @@ status_go() {
 # 手动安装时常用小写的 20-dsh-32，所以大小写都要认
 installed_logo() {
     local f
-    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]*; do
+    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
         [[ -f $f ]] && { printf '%s' "${f##*/}"; return; }
     done
 }
@@ -952,8 +964,8 @@ do_ssh_check() {
     case $rc in
         0) ok "结论：不受 regreSSHion 影响。" ;;
         1) printf '%s%s 结论：受影响，请尽快升级 openssh-server：apt update && apt install openssh-server%s\n' "$RED" "$G_ERR" "$NC" ;;
-        2) info " 结论：系统里没有 sshd / ssh，无需处理。" ;;
-        3) info " 结论：无法识别 OpenSSH 版本，请手动执行 sshd -V 查看。" ;;
+        2) warn "未找到 sshd，无法判断服务端状态。" ;;
+        3) warn "无法确认服务端版本，请检查 openssh-server 软件包和 sshd -V 输出。" ;;
     esac
     pause
 }
@@ -992,8 +1004,28 @@ do_go() {
 }
 
 # ---- 登录面板 motd -----------------------------------------------------------
-# 删除所有已安装的 logo，大小写两种文件名都删
-remove_logos() { rm -f -- "$MOTD_DIR"/20-[Dd][Ss][Hh]*; }
+# 只处理工具支持的四种文件名，保留自定义面板和备份。
+remove_logos() {
+    local file keep=${1:-}
+    for file in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
+        [[ $file == "$keep" || ( -n $keep && $file -ef $keep ) ]] && continue
+        rm -f -- "$file" || { warn "删除 $file 失败"; return 1; }
+    done
+    return 0
+}
+
+# 先在同一文件系统写完，再替换，避免安装失败时丢失原面板。
+motd_install_file() {
+    local src=$1 dest=$2 tmp
+    mkdir -p -- "$MOTD_DIR" && tmp=$(mktemp "$MOTD_DIR/.linux-tools.XXXXXX") || {
+        warn "无法在 $MOTD_DIR 创建临时文件"; return 1
+    }
+    if ! install -m 0755 -- "$src" "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
+        rm -f -- "$tmp"
+        warn "安装 $dest 失败"
+        return 1
+    fi
+}
 
 motd_install_logo() {
     local logos=(20-DSH 20-DSH-32 20-DSH-mono 20-DSH-mono-32) f src
@@ -1011,8 +1043,7 @@ motd_install_logo() {
         [1-4]) f=${logos[MENU_CHOICE - 1]} ;;
         5)
             page "登录面板 $G_ARROW logo"
-            remove_logos
-            ok "已删除 logo"
+            remove_logos && ok "已删除 logo"
             pause; return ;;
         *) return ;;
     esac
@@ -1024,11 +1055,7 @@ motd_install_logo() {
     sh "$src"
     printf '\n'
     if ask_yn "安装这个 logo 吗？" y; then
-        mkdir -p "$MOTD_DIR"
-        # 只保留一个 logo，避免登录时连续打印两个（包括以前手动装的小写 20-dsh-*）
-        remove_logos
-        install -m 0755 "$src" "$MOTD_DIR/$f"
-        ok "已安装 $MOTD_DIR/$f"
+        motd_install_file "$src" "$MOTD_DIR/$f" && remove_logos "$MOTD_DIR/$f" && ok "已安装 $MOTD_DIR/$f"
         pause
     fi
 }
@@ -1036,8 +1063,7 @@ motd_install_logo() {
 motd_install_sysinfo() {
     local src
     src=$(fetch_script update-motd/25-sysinfo) || return
-    mkdir -p "$MOTD_DIR"
-    install -m 0755 "$src" "$MOTD_DIR/25-sysinfo"
+    motd_install_file "$src" "$MOTD_DIR/25-sysinfo" || return 1
     ok "已安装 $MOTD_DIR/25-sysinfo"
     if ! command -v last >/dev/null 2>&1; then
         warn "没有 last 命令，面板里的登录记录会显示为空。Debian 13 可执行：apt install wtmpdb libpam-wtmpdb"
@@ -1046,14 +1072,30 @@ motd_install_sysinfo() {
 
 # Debian 默认会在登录时打印 uname 一行（10-uname）和 /etc/motd 里的免责声明
 motd_hide_default() {
-    local done=0
-    if [[ -f $MOTD_DIR/10-uname && -x $MOTD_DIR/10-uname ]]; then
-        chmod -x "$MOTD_DIR/10-uname" && ok "已停用 $MOTD_DIR/10-uname" && done=1
+    local done=0 tmp
+    if [[ -L $MOTD_FILE || -L $MOTD_BACKUP ]]; then
+        warn "登录信息或备份为符号链接，请手动处理。"; return 1
     fi
-    if [[ -s /etc/motd ]]; then
-        [[ -e $MOTD_BACKUP ]] || cp -a /etc/motd "$MOTD_BACKUP"
-        : > /etc/motd
-        ok "已清空 /etc/motd（原内容备份在 $MOTD_BACKUP）"
+    if [[ -s $MOTD_FILE ]]; then
+        [[ -f $MOTD_FILE ]] || { warn "$MOTD_FILE 不是普通文件"; return 1; }
+        if [[ ! -e $MOTD_BACKUP ]]; then
+            tmp=$(mktemp "$MOTD_BACKUP.XXXXXX") || return 1
+            if ! cp -a -- "$MOTD_FILE" "$tmp" || ! mv -nT -- "$tmp" "$MOTD_BACKUP"; then
+                rm -f -- "$tmp"
+                warn "备份失败，已保留 $MOTD_FILE"; return 1
+            fi
+            rm -f -- "$tmp"
+        fi
+        if [[ ! -f $MOTD_BACKUP || $MOTD_FILE -ef $MOTD_BACKUP ]] || ! cmp -s -- "$MOTD_FILE" "$MOTD_BACKUP"; then
+            warn "备份与当前内容不一致或不是独立文件，已保留 $MOTD_FILE"; return 1
+        fi
+        : > "$MOTD_FILE" || { warn "清空 $MOTD_FILE 失败"; return 1; }
+        ok "已清空 $MOTD_FILE（原内容备份在 $MOTD_BACKUP）"
+        done=1
+    fi
+    if [[ -f $MOTD_DIR/10-uname && -x $MOTD_DIR/10-uname ]]; then
+        chmod -x "$MOTD_DIR/10-uname" || { warn "停用 10-uname 失败"; return 1; }
+        ok "已停用 $MOTD_DIR/10-uname"
         done=1
     fi
     (( done )) || info " 默认内容已经是隐藏状态，不需要修改。"
@@ -1064,18 +1106,22 @@ motd_preview() {
     if command -v run-parts >/dev/null 2>&1 && [[ -d $MOTD_DIR ]]; then
         run-parts "$MOTD_DIR"
     fi
-    [[ -s /etc/motd ]] && cat /etc/motd
+    [[ -s $MOTD_FILE ]] && cat "$MOTD_FILE"
     run_banner "结束"
 }
 
 motd_uninstall() {
     ask_yn "删除本工具安装的 logo 和系统信息面板，并恢复 Debian 默认内容？" n || return
-    remove_logos
-    rm -f -- "$MOTD_DIR/25-sysinfo"
-    [[ -f $MOTD_DIR/10-uname ]] && chmod +x "$MOTD_DIR/10-uname"
-    if [[ -f $MOTD_BACKUP ]]; then
-        mv -f "$MOTD_BACKUP" /etc/motd
+    if [[ -e $MOTD_BACKUP || -L $MOTD_BACKUP ]]; then
+        if [[ ! -f $MOTD_BACKUP || -L $MOTD_BACKUP || -L $MOTD_FILE || -s $MOTD_FILE ]]; then
+            warn "备份异常或登录信息已更改，请手动检查 $MOTD_FILE 和 $MOTD_BACKUP，已取消卸载。"
+            return 1
+        fi
+        mv -fT -- "$MOTD_BACKUP" "$MOTD_FILE" || { warn "恢复登录信息失败"; return 1; }
     fi
+    remove_logos || return 1
+    rm -f -- "$MOTD_DIR/25-sysinfo" || return 1
+    if [[ -f $MOTD_DIR/10-uname ]]; then chmod +x "$MOTD_DIR/10-uname" || return 1; fi
     ok "已卸载登录面板"
 }
 
@@ -1115,7 +1161,7 @@ do_motd() {
 fetch_remote() {
     local name=$1 out="$WORK_DIR/thirdparty/$1" url
     shift
-    mkdir -p "$WORK_DIR/thirdparty"
+    mkdir -p -- "$WORK_DIR/thirdparty" || return 1
     for url in "$@"; do
         printf ' %s下载 %s ...%s\n' "$DIM" "$url" "$NC" >&2
         download "$url" "$out" && { printf '%s' "$out"; return; }
@@ -1177,7 +1223,7 @@ ask_port() {
     local p
     while true; do
         p=$(ask_value "$1" 22 '^[0-9]{1,5}$')
-        (( p >= 1 && p <= 65535 )) && { printf '%s' "$p"; return; }
+        (( 10#$p >= 1 && 10#$p <= 65535 )) && { printf '%s' "$((10#$p))"; return; }
         printf '   %s端口范围是 1-65535。%s\n' "$RED" "$NC" >&2
     done
 }
@@ -1404,8 +1450,10 @@ dd_confirm() {
     printf '\n'
     info " ${DIM}开始前请确认：数据已经备份；会用服务商的 VNC / 控制台（网络配置不对时只能从那里救）。$NC"
     printf '\n'
-    name=$(hostname 2>/dev/null)
-    name=${name:-yes}
+    if ! name=$(hostname 2>/dev/null) || [[ -z $name ]]; then
+        warn "无法获取主机名，已取消重装。"
+        return 1
+    fi
     read_tty " $RED?$NC 确认重装请输入本机主机名 $BOLD$name$NC（输入别的 = 取消）: " || READ_LINE=''
     if [[ $READ_LINE != "$name" ]]; then
         info " 已取消，没有做任何修改。"
@@ -1691,6 +1739,7 @@ dd_ready() {
 }
 
 # build.sh 在生成整合版时，会把所有子脚本的内容插到下面这一行（在线版里这一行什么都不做）
+BUNDLED=1
 # ---- 以下为内置子脚本（共 17 个） ----
 payload_Debian_clear_sh() {
 cat <<'__LT_PAYLOAD_END__'
@@ -1803,7 +1852,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -2555,7 +2605,8 @@ scan_usercache() {
 step_usercache() {
     local d
     for d in "${CACHE_DIRS[@]}"; do
-        run find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+        # 让 find 自己删除，避免递归 rm 进入缓存中的其他文件系统。
+        run find "$d" -xdev -mindepth 1 -delete
     done
 }
 
@@ -2865,7 +2916,7 @@ cat <<'__LT_PAYLOAD_END__'
 # 用法：
 #   sudo bash cve-2026-98432.sh           交互式菜单
 #   sudo bash cve-2026-98432.sh --check   只检测。返回码：0 不受影响  1 受影响
-#                                          2 已装好修复版内核、等待重启  3 无法判断
+#                                          2 已装修复版，确认启动项后切换  3 无法判断
 #   sudo bash cve-2026-98432.sh --fix     不提问，升级内核（不会自动重启）
 #
 # 修复：升级到修复版内核并重启。
@@ -2964,7 +3015,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -3375,7 +3427,7 @@ usage() {
 用法: sudo bash ${0##*/} [选项]
 
   （不带参数）   打开交互式菜单
-  --check        只检测。返回码 0 不受影响，1 受影响，2 等待重启，3 无法判断
+  --check        只检测。返回码 0 不受影响，1 受影响，2 已装修复版，确认启动项后切换，3 无法判断
   --fix          不提问，升级内核（不会自动重启）
   -h, --help     显示本帮助
 EOF
@@ -3481,6 +3533,7 @@ eval_installed() {
     local name ver
     KPKGS=()
     FIXED_INSTALLED=0
+    [[ -z $CONTAINER ]] || return 0  # 容器的软件包不能说明宿主机装了什么
     while IFS=$'\t' read -r name ver; do
         [[ -n $name ]] || continue
         local st
@@ -3536,7 +3589,7 @@ check_state() {
         affected|nofix)
             if (( FIXED_INSTALLED )); then
                 CHECK_LEVEL=warn; CHECK_RC=2
-                CHECK_MSG="已经装好修复版内核，但还没重启，现在运行的仍是有漏洞的内核。重启后生效。"
+                CHECK_MSG="当前运行的内核仍受影响。已安装修复版内核，请确认启动项后重启切换，再复查运行版本。"
             else
                 CHECK_LEVEL=danger; CHECK_RC=1
                 CHECK_MSG="当前内核受 $CVE 影响，请升级内核并重启；暂时不能重启可以先用临时缓解。"
@@ -3571,7 +3624,7 @@ show_check() {
             status_badge "$st" 30
             printf ' %s %-36s %-22s %s\n' "$mark" "$name" "$ver" "$BADGE"
         done
-        info "   ${DIM}$G_SEL 正在运行$NC"
+        info "   ${DIM}$G_SEL 包名与 uname -r 匹配，不能据此确认运行构建$NC"
     fi
 
     hr "$UI_W"
@@ -3612,7 +3665,7 @@ fix_kernel() {
     while read -r m; do [[ -n $m ]] && metas+=("$m"); done < <(kernel_metas)
 
     step "更新软件包列表 ..."
-    apt_get update -qq || { warn "apt update 失败，请检查网络和软件源"; return 1; }
+    apt_get -o APT::Update::Error-Mode=any update -qq || { warn "apt update 失败，请检查网络和软件源"; return 1; }
 
     if (( ${#metas[@]} )); then
         step "升级内核元包：${metas[*]}"
@@ -3633,7 +3686,7 @@ fix_kernel() {
         return 0
     fi
     if (( FIXED_INSTALLED )); then
-        ok "修复版内核已安装，重启后生效。"
+        ok "修复版内核已安装，请确认启动项后重启切换并复查。"
         if ask_yn "现在重启吗？" n; then
             step "系统将在 5 秒后重启 ..."
             sleep 5
@@ -3661,7 +3714,7 @@ apply_mitigation() {
     local nft migrate
     if ! command -v nft >/dev/null 2>&1; then
         ask_yn "临时缓解需要 nftables，现在安装吗？" y || return 1
-        { apt_get update -qq && apt_get install -y nftables; } || { warn "安装 nftables 失败"; return 1; }
+        { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y nftables; } || { warn "安装 nftables 失败"; return 1; }
     fi
     nft=$(command -v nft)
 
@@ -3755,7 +3808,8 @@ menu() {
         menu_item 1 "详细检测结果" "info|列出已安装的每个内核"
         case $CHECK_RC in
             0) menu_item 2 "升级内核修复" "off|当前内核不受影响" ;;
-            2) menu_item 2 "升级内核修复" "warn|修复版已装好，重启即可" ;;
+            2) menu_item 2 "升级内核修复" "warn|已装修复版，确认启动项后重启切换" ;;
+            3) menu_item 2 "升级内核修复" "warn|无法判断，请先核实运行内核和补丁" ;;
             *) menu_item 2 "升级内核修复" "danger|升级内核元包，需要重启" ;;
         esac
         if mitigation_loaded; then
@@ -3832,7 +3886,7 @@ cat <<'__LT_PAYLOAD_END__'
 # 用法：
 #   sudo bash cve-2026-99288.sh           交互式菜单
 #   sudo bash cve-2026-99288.sh --check   只检测。返回码：0 不受影响  1 受影响
-#                                          2 已装好修复版内核、等待重启  3 无法判断
+#                                          2 已装修复版，确认启动项后切换  3 无法判断
 #   sudo bash cve-2026-99288.sh --fix     不提问，升级内核（不会自动重启）
 #
 # 修复：升级到修复版内核并重启。
@@ -3936,7 +3990,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -4347,7 +4402,7 @@ usage() {
 用法: sudo bash ${0##*/} [选项]
 
   （不带参数）   打开交互式菜单
-  --check        只检测。返回码 0 不受影响，1 受影响，2 等待重启，3 无法判断
+  --check        只检测。返回码 0 不受影响，1 受影响，2 已装修复版，确认启动项后切换，3 无法判断
   --fix          不提问，升级内核（不会自动重启）
   -h, --help     显示本帮助
 EOF
@@ -4418,7 +4473,12 @@ pkg_status() {
 # status_badge <结论> [最大宽度]：彩色结论放进 BADGE
 status_badge() {
     case $1 in
-        fixed)      badge "on|已修复" "${2:-}" ;;
+        fixed)
+            if [[ $ARCH == x86_64 || $ARCH == i?86 ]]; then
+                badge "on|已修复" "${2:-}"
+            else
+                badge "warn|额外补丁待确认" "${2:-}"
+            fi ;;
         unaffected) badge "on|不受影响" "${2:-}" ;;
         affected)   badge "danger|受影响" "${2:-}" ;;
         nofix)      badge "danger|受影响（上游这个分支还没有修复版，需要 6.12 / 6.18 / 7.3 及以上）" "${2:-}" ;;
@@ -4449,16 +4509,20 @@ eval_running() {
     RUN_VER=''
     RUN_STATUS=unknown
     RUN_BY_LOG=0
-    if changelog_fixed "linux-image-$KREL"; then
-        RUN_STATUS=fixed; RUN_BY_LOG=1
-        return
-    fi
+    local pkg
     if [[ $OS_ID == ubuntu ]]; then
         return      # Ubuntu 会把补丁移植到旧版本号上，不能按上游版本判断
     fi
     if [[ $(uname -v) =~ Debian\ ([0-9][^[:space:]]*) ]]; then
         RUN_VER=${BASH_REMATCH[1]}
-        RUN_STATUS=$(debian_status "$RUN_VER")
+        # 同一 ABI 可对应多个构建，只有包版本与运行构建完全匹配才采信日志。
+        if [[ -z $CONTAINER && $OS_ID == debian ]] &&
+           pkg=$(dpkg-query -W -f='${Status}\t${Version}' "linux-image-$KREL" 2>/dev/null) &&
+           [[ $pkg == *' ok installed'$'\t'"$RUN_VER" ]] && changelog_fixed "linux-image-$KREL"; then
+            RUN_STATUS=fixed; RUN_BY_LOG=1
+        else
+            RUN_STATUS=$(debian_status "$RUN_VER")
+        fi
     elif [[ $KREL =~ ^[0-9]+\.[0-9]+\.0-[0-9]+- ]]; then
         return      # Debian 风格的 ABI 名（6.1.0-41-amd64）看不出真实版本
     else
@@ -4472,6 +4536,7 @@ eval_installed() {
     local name ver st
     KPKGS=()
     FIXED_INSTALLED=0
+    [[ -z $CONTAINER ]] || return 0  # 容器的软件包不能说明宿主机装了什么
     while IFS=$'\t' read -r name ver; do
         [[ -n $name ]] || continue
         st=$(pkg_status "$name" "$ver")
@@ -4575,9 +4640,14 @@ check_state() {
         badge "on|已应用（$UNIT_NAME）"
         kv 单接收队列 "$BADGE"; CHECK_ROWS+=("$KV")
     fi
-    if [[ $ARCH != x86_64 && $ARCH != i?86 ]]; then
-        badge "warn|$ARCH 这类弱内存序架构还需要第二个补丁 5b5d8f351dd9，目前的修复版内核里还没有"
+    if [[ $ARCH != x86_64 && $ARCH != i?86 && $RUN_STATUS != unaffected ]]; then
+        badge "warn|$ARCH 需另行确认额外补丁 5b5d8f351dd9"
         kv 架构 "$BADGE"; CHECK_ROWS+=("$KV")
+        if [[ $RUN_STATUS == fixed ]]; then
+            CHECK_LEVEL=warn; CHECK_RC=3
+            CHECK_MSG="已检测到主补丁，但无法确认 $ARCH 的额外补丁 5b5d8f351dd9，请核对发行版公告。"
+            return
+        fi
     fi
 
     case $RUN_STATUS in
@@ -4585,9 +4655,9 @@ check_state() {
             CHECK_LEVEL=on; CHECK_RC=0
             CHECK_MSG="当前运行的内核不受 $CVE 影响。" ;;
         affected|nofix)
-            if (( FIXED_INSTALLED )); then
+            if (( FIXED_INSTALLED )) && [[ $ARCH == x86_64 || $ARCH == i?86 ]]; then
                 CHECK_LEVEL=warn; CHECK_RC=2
-                CHECK_MSG="已经装好修复版内核，但还没重启，现在运行的仍是有漏洞的内核。重启后生效。"
+                CHECK_MSG="当前运行的内核仍受影响。已安装修复版内核，请确认启动项后重启切换，再复查运行版本。"
             elif [[ $EXPOSE == no ]]; then
                 CHECK_LEVEL=warn; CHECK_RC=1
                 CHECK_MSG="当前内核受 $CVE 影响，但本机现在不满足触发条件。网卡设置可能变化，仍建议升级内核并重启。"
@@ -4625,7 +4695,7 @@ show_check() {
             status_badge "$st" 30
             printf ' %s %-36s %-22s %s\n' "$mark" "$name" "$ver" "$BADGE"
         done
-        info "   ${DIM}$G_SEL 正在运行$NC"
+        info "   ${DIM}$G_SEL 包名与 uname -r 匹配，不能据此确认运行构建$NC"
     fi
 
     hr "$UI_W"
@@ -4666,7 +4736,7 @@ fix_kernel() {
     while read -r m; do [[ -n $m ]] && metas+=("$m"); done < <(kernel_metas)
 
     step "更新软件包列表 ..."
-    apt_get update -qq || { warn "apt update 失败，请检查网络和软件源"; return 1; }
+    apt_get -o APT::Update::Error-Mode=any update -qq || { warn "apt update 失败，请检查网络和软件源"; return 1; }
 
     if (( ${#metas[@]} )); then
         step "升级内核元包：${metas[*]}"
@@ -4683,11 +4753,19 @@ fix_kernel() {
     eval_running
     eval_installed
     if [[ $RUN_STATUS == fixed || $RUN_STATUS == unaffected ]]; then
-        ok "当前运行的内核已经不受影响。"
+        if [[ $RUN_STATUS == fixed && $ARCH != x86_64 && $ARCH != i?86 ]]; then
+            warn "当前运行的内核已含主补丁，仍需确认 $ARCH 的额外补丁 5b5d8f351dd9。"
+        else
+            ok "当前运行的内核已经不受影响。"
+        fi
         return 0
     fi
     if (( FIXED_INSTALLED )); then
-        ok "修复版内核已安装，重启后生效。"
+        if [[ $ARCH != x86_64 && $ARCH != i?86 ]]; then
+            warn "已安装含主补丁的内核，请确认额外补丁 5b5d8f351dd9 和启动项后再切换。"
+        else
+            ok "修复版内核已安装，请确认启动项后重启切换并复查。"
+        fi
         if ask_yn "现在重启吗？" n; then
             step "系统将在 5 秒后重启 ..."
             sleep 5
@@ -4811,7 +4889,7 @@ apply_rxq() {
     fi
     if ! command -v ethtool >/dev/null 2>&1; then
         ask_yn "修改接收队列需要 ethtool，现在安装吗？" y || return 1
-        { apt_get update -qq && apt_get install -y ethtool; } || { warn "安装 ethtool 失败"; return 1; }
+        { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y ethtool; } || { warn "安装 ethtool 失败"; return 1; }
     fi
     ethtool_bin=$(command -v ethtool)
 
@@ -4949,7 +5027,8 @@ menu() {
         menu_item 1 "详细检测结果" "info|列出已安装的每个内核"
         case $CHECK_RC in
             0) menu_item 2 "升级内核修复" "off|当前内核不受影响" ;;
-            2) menu_item 2 "升级内核修复" "warn|修复版已装好，重启即可" ;;
+            2) menu_item 2 "升级内核修复" "warn|已装修复版，确认启动项后重启切换" ;;
+            3) menu_item 2 "升级内核修复" "warn|无法判断，请先核实运行内核和补丁" ;;
             *) menu_item 2 "升级内核修复" "danger|升级内核元包，需要重启" ;;
         esac
         if [[ $(syncookies_value) == 0 ]]; then
@@ -5132,7 +5211,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -5620,7 +5700,6 @@ install_docker() {
         warn "以下软件包与 Docker 官方版冲突，需要先卸载：${conflicts[*]}"
         info " /var/lib/docker 里的镜像、容器和数据卷会保留，但用旧版跑着的容器会停止。"
         ask_yn "卸载这些软件包并继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
-        apt_get remove -y "${conflicts[@]}" || { warn "卸载冲突的软件包失败"; return 1; }
     fi
 
     # ---- 依赖 ---------------------------------------------------------------
@@ -5629,7 +5708,7 @@ install_docker() {
     [[ -f /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
     if (( ${#missing[@]} )); then
         step "安装依赖：${missing[*]} ..."
-        { apt_get update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
+        { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
     fi
 
     # ---- 软件源 -------------------------------------------------------------
@@ -5646,15 +5725,18 @@ install_docker() {
         fi
     fi
 
-    install -d -m 755 /etc/apt/keyrings
-    tmp=$(mktemp) || return 1
+    install -d -m 755 /etc/apt/keyrings || return 1
+    tmp=$(mktemp "$KEYRING.XXXXXXXX") || return 1
     if ! curl -fsSL --max-time 30 "$base/gpg" -o "$tmp" || ! gpg --show-keys "$tmp" >/dev/null 2>&1; then
         rm -f -- "$tmp"
         warn "下载或校验签名密钥失败：$base/gpg"
         return 1
     fi
-    install -m 644 "$tmp" "$KEYRING"
-    rm -f -- "$tmp"
+    if ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$KEYRING"; then
+        rm -f -- "$tmp"
+        warn "安装签名密钥失败：$KEYRING"
+        return 1
+    fi
 
     # 以前按别的教程加过的 Docker 源（signed-by 不同）会让 apt update 报冲突，先停用
     while IFS= read -r f; do others+=("$f"); done < <(
@@ -5662,17 +5744,29 @@ install_docker() {
         grep -vxF "$SOURCE_LIST")
     if (( ${#others[@]} )); then
         for f in "${others[@]}"; do
-            mv -f -- "$f" "$f.linux-tools.bak"
+            if [[ -e $f.linux-tools.bak || -L $f.linux-tools.bak ]] ||
+               ! mv -T -- "$f" "$f.linux-tools.bak"; then
+                warn "无法安全备份 $f，请检查已有备份和软件源。"
+                return 1
+            fi
             info " 已停用以前的 Docker 软件源：$f（改名为 $f.linux-tools.bak）"
         done
     fi
 
-    printf 'deb [arch=%s signed-by=%s] %s %s stable\n' "$arch" "$KEYRING" "$base" "$codename" > "$SOURCE_LIST"
-    chmod 644 "$SOURCE_LIST"
+    tmp=$(mktemp "$SOURCE_LIST.XXXXXXXX") || return 1
+    if ! printf 'deb [arch=%s signed-by=%s] %s %s stable\n' "$arch" "$KEYRING" "$base" "$codename" > "$tmp" ||
+       ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$SOURCE_LIST"; then
+        rm -f -- "$tmp"
+        warn "写入软件源失败：$SOURCE_LIST"
+        return 1
+    fi
 
     # ---- 安装 ---------------------------------------------------------------
     step "安装 Docker 和 Docker Compose（已安装时会升级到最新版）..."
-    apt_get update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
+    apt_get -o APT::Update::Error-Mode=any update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
+    if (( ${#conflicts[@]} )); then
+        apt_get remove -y "${conflicts[@]}" || { warn "卸载冲突的软件包失败"; return 1; }
+    fi
     apt_get install -y "${PACKAGES[@]}" || { warn "Docker 安装失败"; return 1; }
     hash -r
 
@@ -5684,10 +5778,10 @@ install_docker() {
     fi
 
     # ---- 可选设置 -----------------------------------------------------------
-    if [[ ! -s $DAEMON_JSON ]]; then
+    if [[ ! -e $DAEMON_JSON && ! -L $DAEMON_JSON ]]; then
         if ask_yn "配置容器日志轮转（每个容器最多保留 3 个 10M 的日志文件）吗？" y; then
-            install -d -m 755 /etc/docker
-            cat > "$DAEMON_JSON" <<'EOF'
+            install -d -m 755 /etc/docker || return 1
+            cat > "$DAEMON_JSON" <<'EOF' || return 1
 {
   "log-driver": "json-file",
   "log-opts": {
@@ -5696,7 +5790,8 @@ install_docker() {
   }
 }
 EOF
-            systemctl restart docker && ok "已写入 $DAEMON_JSON（只对之后新建的容器生效）"
+            systemctl restart docker || { warn "Docker 重启失败，请检查 $DAEMON_JSON"; return 1; }
+            ok "已写入 $DAEMON_JSON（只对之后新建的容器生效）"
         fi
     else
         info " 已存在 $DAEMON_JSON，没有修改。"
@@ -5957,7 +6052,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -6151,8 +6247,15 @@ if [ -x "$GO_BIN" ]; then
   ask_yn "是否替换为 go$GO_VERSION？" n || { info " 保留现有安装，没有做任何修改。"; exit 0; }
 fi
 
-temp_dir=$(mktemp -d)
-trap 'rm -rf "$temp_dir"' EXIT
+temp_dir=$(mktemp -d "$INSTALL_DIR/.go-install.XXXXXXXX")
+cleanup_go() {
+  if [[ -e $temp_dir/previous || -L $temp_dir/previous ]]; then
+    warn "旧安装保留在 $temp_dir/previous，请检查后手动恢复。"
+  else
+    rm -rf -- "$temp_dir"
+  fi
+}
+trap cleanup_go EXIT
 
 package="go$GO_VERSION.$ARCH.tar.gz"
 url="https://dl.google.com/go/$package"
@@ -6163,22 +6266,17 @@ curl -fL --progress-bar -o "$temp_dir/$package" "$url" || die "下载失败：$u
 # 官方 .sha256 文件里只有哈希值，没有文件名，需要拼成 "哈希  文件名" 再校验
 step "验证文件完整性 ..."
 expected=$(curl -fsSL "$url.sha256") || die "无法下载校验文件"
-(cd "$temp_dir" && echo "$expected  $package" | sha256sum -c --quiet -) \
+[[ $expected =~ ^[[:xdigit:]]{64}$ ]] || die "校验文件格式无效"
+(cd "$temp_dir" && printf '%s  %s\n' "$expected" "$package" | sha256sum -c --quiet -) \
   || die "校验和不匹配！文件可能损坏或被篡改"
 
-# 官方建议：先删除旧目录再解压，避免新旧文件混在一起
-step "正在安装到 $INSTALL_DIR/go ..."
-rm -rf "$INSTALL_DIR/go"
-tar -C "$INSTALL_DIR" -xzf "$temp_dir/$package"
-
-cat > "$PROFILE_SNIPPET" <<'EOF'
-# Go 环境变量（由 golong.sh 生成）
-export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin"
-EOF
-chmod 644 "$PROFILE_SNIPPET"
-
-step "验证安装 ..."
-"$GO_BIN" version | sed 's/^/   /'
+# 在同一文件系统的空目录中解压并验证，失败时不动旧安装。
+step "验证新版本 ..."
+tar -C "$temp_dir" -xzf "$temp_dir/$package"
+staged_go="$temp_dir/go/bin/go"
+version=$(GOROOT="$temp_dir/go" GOTOOLCHAIN=local "$staged_go" version)
+[[ $version == "go version go$GO_VERSION "* ]] || die "解压后的 Go 版本不匹配"
+info "   $version"
 
 # 用 go run 跑一个单文件程序，模块模式下不需要 go.mod
 cat > "$temp_dir/hello.go" <<'EOF'
@@ -6190,7 +6288,31 @@ func main() {
 	fmt.Println("Go 安装成功！")
 }
 EOF
-GOCACHE="$temp_dir/cache" GOPATH="$temp_dir/gopath" "$GO_BIN" run "$temp_dir/hello.go" | sed 's/^/   /'
+GOROOT="$temp_dir/go" GOTOOLCHAIN=local GOCACHE="$temp_dir/cache" GOPATH="$temp_dir/gopath" \
+  "$staged_go" run "$temp_dir/hello.go" | sed 's/^/   /'
+
+step "正在安装到 $INSTALL_DIR/go ..."
+if [[ -e $INSTALL_DIR/go || -L $INSTALL_DIR/go ]]; then
+  [[ -x $GO_BIN ]] || die "目标路径已有非标准安装，请先检查 $INSTALL_DIR/go"
+  mv -T -- "$INSTALL_DIR/go" "$temp_dir/previous"
+fi
+if ! mv -T -- "$temp_dir/go" "$INSTALL_DIR/go"; then
+  if [[ -e $temp_dir/previous || -L $temp_dir/previous ]]; then
+    mv -T -- "$temp_dir/previous" "$INSTALL_DIR/go" || die "恢复旧安装失败"
+  fi
+  die "安装新版本失败"
+fi
+rm -rf -- "$temp_dir/previous"
+
+if [[ ! -e $PROFILE_SNIPPET && ! -L $PROFILE_SNIPPET ]]; then
+  cat > "$PROFILE_SNIPPET" <<'EOF'
+# Go 环境变量（由 golong.sh 生成）
+export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin"
+EOF
+  chmod 644 "$PROFILE_SNIPPET"
+else
+  info "   已保留 $PROFILE_SNIPPET，请确认 PATH 包含 $INSTALL_DIR/go/bin。"
+fi
 
 printf '\n'
 ok "安装完成！"
@@ -6295,7 +6417,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -6451,10 +6574,10 @@ kv() {
 }
 # <<< lib/ui.sh <<<
 
-# 合法主机名：每段 1-63 个字符，只含字母、数字和 -，不能以 - 开头或结尾；总长不超过 253
+# Linux 内核主机名最多 64 字节；分段读取前先检查整个参数，避免漏掉换行后的内容。
 valid_hostname() {
-    local h=$1 label labels=()
-    [[ -n $h && ${#h} -le 253 && $h != *. && $h != .* ]] || return 1
+    local LC_ALL=C h=$1 label labels=()
+    [[ ${#h} -le 64 && $h =~ ^[a-z0-9.-]+$ && $h != *. && $h != .* ]] || return 1
     IFS='.' read -ra labels <<<"$h"
     for label in "${labels[@]}"; do
         [[ $label =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || return 1
@@ -6475,21 +6598,33 @@ set_hostname() {
 # 把 /etc/hosts 的 127.0.1.1 一行改成新主机名，没有就加一行
 update_hosts() {
     local new=$1 old=$2 short=${1%%.*} entry tmp b
-    [[ -f $HOSTS ]] || return 0
+    if [[ -L $HOSTS || ! -f $HOSTS ]]; then
+        warn "拒绝更新 $HOSTS：文件不存在、不是普通文件或是符号链接。"
+        return 1
+    fi
     if [[ $new == *.* ]]; then entry="127.0.1.1	$new $short"; else entry="127.0.1.1	$new"; fi
 
-    b="$HOSTS.bak.$(date +%Y%m%d_%H%M%S)"
-    cp -a "$HOSTS" "$b"
-    tmp=$(mktemp) || return 1
-    if grep -qE '^[[:space:]]*127\.0\.1\.1[[:space:]]' "$HOSTS"; then
-        awk -v e="$entry" '$1 == "127.0.1.1" && !done { print e; done = 1; next } { print }' "$HOSTS" > "$tmp"
-    else
-        cat "$HOSTS" > "$tmp"
-        printf '%s\n' "$entry" >> "$tmp"
+    b=$(mktemp -- "$HOSTS.bak.XXXXXXXX") || return 1
+    if ! cp -a -- "$HOSTS" "$b"; then
+        rm -f -- "$b"
+        warn "备份 $HOSTS 失败。"
+        return 1
     fi
-    # 用 cat 写回，保留原文件的权限和属主
-    cat "$tmp" > "$HOSTS"
-    rm -f -- "$tmp"
+    tmp=$(mktemp -- "$HOSTS.tmp.XXXXXXXX") || return 1
+    # 从备份生成新内容。awk 的 print 会补齐末行换行，pipefail 捕获读取失败。
+    if ! cat -- "$b" | awk -v e="$entry" '
+        $1 == "127.0.1.1" && !done { print e; done = 1; next }
+        { print }
+        END { if (!done) print e }
+    ' > "$tmp" ||
+       ! chown --reference="$b" -- "$tmp" ||
+       ! chmod --reference="$b" -- "$tmp" ||
+       [[ -L $HOSTS ]] || ! mv -fT -- "$tmp" "$HOSTS"; then
+        # 容器中的 hosts 可能是挂载点，不能原子替换时也不能直接覆盖。
+        rm -f -- "$tmp"
+        warn "更新 $HOSTS 失败，原文件备份在 $b。"
+        return 1
+    fi
     ok "已更新 $HOSTS：$entry"
     info "   ${DIM}原文件备份在 $b$NC"
 
@@ -6503,15 +6638,31 @@ update_hosts() {
 
 # cloud-init 的 preserve_hostname 默认是 false，重启时会把主机名改回服务商设置的值
 keep_with_cloud_init() {
+    local tmp
     [[ -d /etc/cloud ]] || return 0
     command -v cloud-init >/dev/null 2>&1 || return 0
+    if [[ -L $CLOUD_CFG_DIR || -L $CLOUD_KEEP ]]; then
+        warn "拒绝通过符号链接写入 $CLOUD_KEEP。"
+        return 1
+    fi
     if grep -rqsE '^[[:space:]]*preserve_hostname:[[:space:]]*true' /etc/cloud/cloud.cfg "$CLOUD_CFG_DIR"; then
+        return 0
+    fi
+    if [[ -e $CLOUD_KEEP ]]; then
+        warn "$CLOUD_KEEP 已存在，保留原配置，请手动检查 preserve_hostname。"
         return 0
     fi
     warn "检测到 cloud-init，它默认会在重启时把主机名改回服务商面板里的名字。"
     if ask_yn "让 cloud-init 保留新主机名吗？（写入 $CLOUD_KEEP）" y; then
-        mkdir -p "$CLOUD_CFG_DIR"
-        printf '# 由 Linux-tools hostname.sh 生成：重启时不要改回主机名\npreserve_hostname: true\n' > "$CLOUD_KEEP"
+        mkdir -p -- "$CLOUD_CFG_DIR" || return 1
+        tmp=$(mktemp -- "$CLOUD_KEEP.tmp.XXXXXXXX") || return 1
+        # 只在目标仍不存在时发布完整文件，避免覆盖同时创建的手工配置。
+        if ! printf '# 由 Linux-tools hostname.sh 生成：重启时不要改回主机名\npreserve_hostname: true\n' > "$tmp" ||
+           ! ln -T -- "$tmp" "$CLOUD_KEEP"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        rm -f -- "$tmp" || return 1
         ok "已写入 $CLOUD_KEEP"
     else
         info " 没有修改 cloud-init，重启后主机名可能会被改回去。"
@@ -6541,7 +6692,7 @@ main() {
 
     new=${input,,}
     [[ $new != "$input" ]] && info "   ${DIM}主机名不区分大小写，统一用小写：$new$NC"
-    valid_hostname "$new" || die "主机名不合法：$input（每段 1-63 个字母、数字或 -，不能以 - 开头或结尾）"
+    valid_hostname "$new" || die "主机名不合法：$input（总长最多 64 字节，每段 1-63 个字母、数字或 -，不能以 - 开头或结尾）"
     if [[ $new == "$old" ]]; then
         ok "主机名已经是 $new，无需修改。"
         exit 0
@@ -6553,8 +6704,8 @@ main() {
 
     set_hostname "$new" || die "修改主机名失败。"
     ok "主机名已改为 $new"
-    update_hosts "$new" "$old"
-    keep_with_cloud_init
+    update_hosts "$new" "$old" || die "主机名已改为 $new，但更新 $HOSTS 失败。请手动检查 127.0.1.1 的映射。"
+    keep_with_cloud_init || die "主机名已改为 $new，但配置 cloud-init 失败，重启后主机名可能会被改回去。"
     info "   ${DIM}当前 shell 的提示符要重新登录后才会显示新主机名。$NC"
 }
 
@@ -6655,7 +6806,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -6818,7 +6970,7 @@ check_deps() {
   command -v gpg  &> /dev/null || missing+=(gpg)
   if (( ${#missing[@]} )); then
     step "正在安装依赖项: ${missing[*]} ..."
-    apt-get update -qq
+    apt-get -o APT::Update::Error-Mode=any update -qq
     apt-get install -y -qq "${missing[@]}"
   fi
 }
@@ -6844,7 +6996,9 @@ import_gpg_key() {
   step "下载并验证 GPG 密钥 ..."
   # 全局变量 + EXIT trap：任何一步失败退出时都能删掉临时文件
   temp_key=$(mktemp)
-  trap 'rm -f "$temp_key"' EXIT
+  temp_ring=''
+  temp_list=''
+  trap 'rm -f -- "$temp_key" "$temp_ring" "$temp_list"' EXIT
 
   # 下载密钥并验证状态码
   if ! curl -fsSL "$GPG_KEY_URL" -o "$temp_key"; then
@@ -6857,22 +7011,27 @@ import_gpg_key() {
   fi
 
   # 转换并安装密钥
-  gpg --dearmor --yes -o "$GPG_KEY_PATH" "$temp_key"
-  chmod 644 "$GPG_KEY_PATH"
+  temp_ring=$(mktemp "$GPG_KEY_PATH.XXXXXXXX")
+  gpg --dearmor --yes -o "$temp_ring" "$temp_key"
+  gpg --show-keys "$temp_ring" >/dev/null 2>&1 || die "转换后的密钥无效"
+  chmod 644 "$temp_ring"
+  mv -fT -- "$temp_ring" "$GPG_KEY_PATH"
 }
 
 # 添加软件源
 add_repository() {
   step "添加软件源 ..."
-  echo "$REPO_ENTRY" > "$SOURCE_LIST_PATH"
-  chmod 644 "$SOURCE_LIST_PATH"
+  temp_list=$(mktemp "$SOURCE_LIST_PATH.XXXXXXXX")
+  printf '%s\n' "$REPO_ENTRY" > "$temp_list"
+  chmod 644 "$temp_list"
+  mv -fT -- "$temp_list" "$SOURCE_LIST_PATH"
   info "   ${DIM}$REPO_ENTRY$NC"
 }
 
 # 安装软件包
 install_package() {
   step "更新软件包列表 ..."
-  apt-get update -qq
+  apt-get -o APT::Update::Error-Mode=any update -qq
 
   step "安装 q ..."
   if ! apt-get install -y -qq q; then
@@ -7024,7 +7183,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -7495,25 +7655,33 @@ install_singbox() {
     command -v openssl >/dev/null 2>&1 || missing+=(openssl)
     if (( ${#missing[@]} )); then
         step "安装依赖：${missing[*]} ..."
-        { apt_get update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
+        { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y -qq "${missing[@]}"; } || { warn "依赖安装失败"; return 1; }
     fi
 
     step "配置 sing-box 官方软件源..."
-    install -d -m 755 /etc/apt/keyrings
-    tmp=$(mktemp) || return 1
+    install -d -m 755 /etc/apt/keyrings || return 1
+    tmp=$(mktemp "$KEYRING.XXXXXXXX") || return 1
     if ! curl -fsSL "$GPG_KEY_URL" -o "$tmp" || ! gpg --show-keys "$tmp" >/dev/null 2>&1; then
         rm -f -- "$tmp"
         warn "下载或校验签名密钥失败：$GPG_KEY_URL"
         return 1
     fi
-    install -m 644 "$tmp" "$KEYRING"
-    rm -f -- "$tmp"
-    printf 'deb [arch=%s signed-by=%s] https://deb.sagernet.org/ * *\n' \
-        "$(dpkg --print-architecture)" "$KEYRING" > "$SOURCE_LIST"
-    chmod 644 "$SOURCE_LIST"
+    if ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$KEYRING"; then
+        rm -f -- "$tmp"
+        warn "安装签名密钥失败：$KEYRING"
+        return 1
+    fi
+    tmp=$(mktemp "$SOURCE_LIST.XXXXXXXX") || return 1
+    if ! printf 'deb [arch=%s signed-by=%s] https://deb.sagernet.org/ * *\n' \
+        "$(dpkg --print-architecture)" "$KEYRING" > "$tmp" ||
+       ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$SOURCE_LIST"; then
+        rm -f -- "$tmp"
+        warn "写入软件源失败：$SOURCE_LIST"
+        return 1
+    fi
 
     step "安装 sing-box..."
-    apt_get update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
+    apt_get -o APT::Update::Error-Mode=any update -qq || { warn "apt update 失败，请检查网络和 $SOURCE_LIST"; return 1; }
     apt_get install -y sing-box || { warn "sing-box 安装失败"; return 1; }
     hash -r
     sb_installed || { warn "安装后找不到 sing-box 命令"; return 1; }
@@ -7622,9 +7790,9 @@ configure() {
                     short_id: [$id]
                 }
             }
-        }]' <<<"$ib")
+        }]' <<<"$ib") || return 1
         ci=$(jq --arg p "$rp" --arg w "$rpw" --arg s "$rsni" --arg pk "$pub" --arg id "$sid" \
-            '. + {reality: {port: $p, pwd: $w, sni: $s, pk: $pk, id: $id}}' <<<"$ci")
+            '. + {reality: {port: $p, pwd: $w, sni: $s, pk: $pk, id: $id}}' <<<"$ci") || return 1
     fi
 
     if [[ $mode == 2 || $mode == 3 ]]; then
@@ -7647,38 +7815,61 @@ configure() {
                 certificate_path: $cert,
                 key_path: $key
             }
-        }]' <<<"$ib")
+        }]' <<<"$ib") || return 1
         ci=$(jq --arg p "$ap" --arg w "$apw" --arg s "$asni" \
-            '. + {anytls: {port: $p, pwd: $w, sni: $s}}' <<<"$ci")
+            '. + {anytls: {port: $p, pwd: $w, sni: $s}}' <<<"$ci") || return 1
     fi
 
     # ---- 写入配置：先备份，检查不通过就恢复 ---------------------------------
     printf '\n'
     step "写入配置并检查..."
-    install -d -m 755 "$SB_DIR"
+    local tmp
+    install -d -m 755 "$SB_DIR" || return 1
+    if [[ -L $CONFIG_FILE ]]; then
+        warn "配置文件是符号链接，请先手动检查 $CONFIG_FILE"
+        return 1
+    fi
     if [[ -f $CONFIG_FILE ]]; then
         bak="$CONFIG_FILE.bak"
-        cp -a "$CONFIG_FILE" "$bak"
+        tmp=$(mktemp "$bak.XXXXXXXX") || return 1
+        if ! cp -aT -- "$CONFIG_FILE" "$tmp" || ! mv -fT -- "$tmp" "$bak"; then
+            rm -f -- "$tmp"
+            warn "备份配置失败，未替换配置文件。"
+            return 1
+        fi
     fi
-    jq -n --argjson ib "$ib" '{log: {level: "info", timestamp: true}, inbounds: $ib}' > "$CONFIG_FILE"
-    protect "$CONFIG_FILE"
+    tmp=$(mktemp "$CONFIG_FILE.XXXXXXXX") || return 1
+    if ! jq -n --argjson ib "$ib" '{log: {level: "info", timestamp: true}, inbounds: $ib}' > "$tmp" ||
+       ! protect "$tmp" || ! mv -fT -- "$tmp" "$CONFIG_FILE"; then
+        rm -f -- "$tmp"
+        warn "写入配置失败，未替换配置文件。"
+        return 1
+    fi
 
     # 官方服务用 -C /etc/sing-box 运行，目录里所有 .json 都会合并加载，这里按同样方式检查
     others=$(find "$SB_DIR" -maxdepth 1 -name '*.json' ! -name config.json 2>/dev/null)
     [[ -n $others ]] && warn "$SB_DIR 里还有其他 .json 文件，sing-box 会一起加载：$(tr '\n' ' ' <<<"$others")"
     if ! out=$(sing-box check -C "$SB_DIR" 2>&1); then
-        warn "sing-box check 未通过，已恢复原配置，服务没有重启："
+        warn "sing-box check 未通过，服务没有重启。"
         printf '%s\n' "$out" >&2
-        if [[ -n $bak ]]; then mv -f "$bak" "$CONFIG_FILE"; else rm -f -- "$CONFIG_FILE"; fi
+        if [[ -n $bak ]]; then
+            mv -fT -- "$bak" "$CONFIG_FILE" || warn "恢复配置失败，请检查 $bak"
+        else
+            rm -f -- "$CONFIG_FILE" || warn "清理失败，请检查 $CONFIG_FILE"
+        fi
         return 1
     fi
 
-    printf '%s\n' "$ci" > "$INFO_FILE"
-    chmod 600 "$INFO_FILE"
+    tmp=$(mktemp "$INFO_FILE.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$ci" > "$tmp" || ! mv -fT -- "$tmp" "$INFO_FILE"; then
+        rm -f -- "$tmp"
+        warn "保存节点信息失败，服务没有重启。"
+        return 1
+    fi
     [[ -n $bak ]] && info " 上一次的配置备份在 $bak"
 
-    systemctl enable "$SERVICE" >/dev/null 2>&1
-    systemctl restart "$SERVICE"
+    systemctl enable "$SERVICE" >/dev/null 2>&1 || warn "设置开机启动失败"
+    systemctl restart "$SERVICE" || { warn "sing-box 重启失败，请检查配置和服务日志。"; return 1; }
     sleep 1
     if ! systemctl is-active --quiet "$SERVICE"; then
         warn "sing-box 启动失败，最近的日志："
@@ -7968,7 +8159,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -8492,19 +8684,46 @@ reload_ssh() {
     warn "没有找到正在运行的 ssh 服务，配置会在 ssh 下次启动时生效。"
 }
 
+enable_keyonly() {
+    local actual
+    if [[ -n $2 ]]; then
+        if [[ -s $MAIN_CONF ]]; then
+            sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$MAIN_CONF" || return 1
+        else
+            printf '%s\n' 'Include /etc/ssh/sshd_config.d/*.conf' > "$MAIN_CONF" || return 1
+        fi
+    fi
+    "$SSHD" -t || return 1
+    load_effective
+    actual=$(eff permitrootlogin)
+    [[ -n $SSHD_T && $(eff passwordauthentication) == no &&
+       $(eff kbdinteractiveauthentication) == no && $(eff pubkeyauthentication) == yes &&
+       ${actual/without-password/prohibit-password} == "$1" ]]
+}
+
 # apply_keyonly <root 登录方式：prohibit-password | no | keep>
 apply_keyonly() {
-    local root_mode=$1 me u n total=0 out had_old=0 old=''
+    local root_mode=$1 me u n total=0 saved='' backup='' tmp
     me=$(current_user)
     load_effective
     [[ -n $SSHD_T ]] || { warn "无法读取 sshd 配置（sshd -T 失败），请先修好现有配置。"; return 1; }
+
+    # keep 也要保留旧 drop-in 本身提供的 root 设置。
+    if [[ $root_mode == keep ]]; then
+        root_mode=$(eff permitrootlogin)
+        root_mode=${root_mode/without-password/prohibit-password}
+    fi
+    case $root_mode in
+        yes|no|prohibit-password|forced-commands-only) ;;
+        *) warn "无法确定 root 登录方式，已取消。"; return 1 ;;
+    esac
 
     # ---- 防止把自己锁在外面 -------------------------------------------------
     section "各用户已配置的公钥"
     while read -r u; do
         n=$(keys_of "$u")
-        if [[ $u == root && $root_mode == no ]]; then
-            badge "off|$n 把（root 将被完全禁止登录）"
+        if [[ $u == root && ($root_mode == no || $root_mode == forced-commands-only) ]]; then
+            badge "off|$n 把（root 不能登录交互式终端）"
             kv "$u" "$BADGE" 16; info "$KV"
             continue
         fi
@@ -8534,45 +8753,45 @@ apply_keyonly() {
     printf '\n'
     ask_yn "确认禁止 SSH 密码登录吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
 
-    # ---- 确保 sshd_config 会读取 sshd_config.d ------------------------------
-    if ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$MAIN_CONF"; then
-        local b
-        b="$MAIN_CONF.bak.$(date +%Y%m%d_%H%M%S)"
-        cp -a "$MAIN_CONF" "$b"
-        sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$MAIN_CONF"
-        info " $MAIN_CONF 里没有 Include sshd_config.d，已加在第一行（原文件备份在 $b）"
+    # 暂存文件不匹配 *.conf，写完并设置权限后再替换。
+    mkdir -p -- "$CONF_DIR" || return 1
+    tmp=$(mktemp "$CONF.new.XXXXXXXX") || return 1
+    if ! printf '%s\n' '# 由 Linux-tools ssh-keyonly.sh 生成。' \
+        'PubkeyAuthentication yes' 'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' 'PermitEmptyPasswords no' \
+        "PermitRootLogin $root_mode" > "$tmp" || ! chmod 644 "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
     fi
-
-    # ---- 写入配置，检查不通过就撤销 -----------------------------------------
-    mkdir -p "$CONF_DIR"
-    if [[ -f $CONF ]]; then had_old=1; old=$(cat "$CONF"); fi
-    {
-        echo "# 由 Linux-tools ssh-keyonly.sh 生成。删除本文件并执行 systemctl reload ssh 即可恢复。"
-        echo "PubkeyAuthentication yes"
-        echo "PasswordAuthentication no"
-        echo "KbdInteractiveAuthentication no"
-        echo "PermitEmptyPasswords no"
-        [[ $root_mode != keep ]] && echo "PermitRootLogin $root_mode"
-    } > "$CONF"
-    chmod 644 "$CONF"
-
-    rollback() {
-        if (( had_old )); then printf '%s\n' "$old" > "$CONF"; else rm -f -- "$CONF"; fi
+    grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' "$MAIN_CONF" || {
+        if [[ $? != 1 ]] || ! backup=$(mktemp "$MAIN_CONF.bak.XXXXXXXX") ||
+           ! cp -a -- "$MAIN_CONF" "$backup"; then
+            rm -f -- "$tmp" "$backup"
+            return 1
+        fi
     }
-    if ! out=$("$SSHD" -t 2>&1); then
-        warn "sshd 配置检查失败，已撤销本次修改："
-        printf '%s\n' "$out" >&2
-        rollback
+    if [[ -e $CONF || -L $CONF ]]; then
+        if ! saved=$(mktemp "$CONF.save.XXXXXXXX") || ! mv -fT -- "$CONF" "$saved"; then
+            rm -f -- "$tmp" "$saved" "$backup"
+            return 1
+        fi
+    fi
+    if mv -fT -- "$tmp" "$CONF" && enable_keyonly "$root_mode" "$backup" && reload_ssh; then
+        [[ -z $saved ]] || rm -f -- "$saved"
+        [[ -z $backup ]] || info " 已添加 Include，主配置备份在 $backup"
+    else
+        warn "写入、校验或重载 SSH 配置失败，正在撤销修改，请保留当前会话。"
+        if [[ -n $saved ]]; then
+            mv -fT -- "$saved" "$CONF" || warn "请从 $saved 手动还原 $CONF。"
+        else
+            rm -f -- "$CONF" || warn "请手动删除 $CONF。"
+        fi
+        if [[ -n $backup ]]; then
+            mv -fT -- "$backup" "$MAIN_CONF" || warn "请从 $backup 手动还原 $MAIN_CONF。"
+        fi
+        rm -f -- "$tmp"
         return 1
     fi
-    load_effective
-    if [[ $(eff passwordauthentication) != no || $(eff kbdinteractiveauthentication) != no ]]; then
-        warn "写入后检查发现密码登录仍然开启（可能被 $MAIN_CONF 里更靠前的设置覆盖），已撤销本次修改。"
-        rollback
-        return 1
-    fi
-
-    reload_ssh || return 1
     ok "已禁止 SSH 密码登录，现在只能用密钥登录。"
     printf '\n %s%s 不要关闭当前这个 SSH 窗口！%s先另开一个终端测试：\n\n' "$RED$BOLD" "$G_WARN" "$NC"
     info "   1. 用密钥能登录"
@@ -8589,10 +8808,20 @@ restore_login() {
         info " 没有应用过本脚本的配置，无需恢复。"
         return 0
     fi
-    rm -f -- "$CONF"
-    prep_sshd
-    "$SSHD" -t || warn "sshd 配置检查有问题，请查看上面的输出。"
-    reload_ssh
+    # 同目录暂存，避开 *.conf，失败时原样移回。
+    local saved
+    prep_sshd || return 1
+    saved=$(mktemp "$CONF.restore.XXXXXXXX") || return 1
+    mv -fT -- "$CONF" "$saved" || { rm -f -- "$saved"; return 1; }
+    if ! "$SSHD" -t || ! reload_ssh; then
+        if mv -fT -- "$saved" "$CONF"; then
+            warn "恢复登录设置失败，已放回 $CONF，请核对服务状态。"
+        else
+            warn "恢复登录设置失败，请从 $saved 手动还原 $CONF。"
+        fi
+        return 1
+    fi
+    rm -f -- "$saved" || return 1
     ok "已删除 $CONF，恢复为系统原来的登录设置。"
     load_effective
     if [[ $(eff passwordauthentication) == no ]]; then
@@ -8835,7 +9064,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -9265,6 +9495,8 @@ mem_mb() { awk -v k="$1:" '$1 == k { print int($2 / 1024); exit }' /proc/meminfo
 parse_size() {
     local s=${1^^}
     s=${s%B}
+    # 在 Bash 整数运算前限制有效位数，连同 G 到 M 的换算也不会溢出。
+    [[ $s =~ ^0*[0-9]{1,15}[MG]?$ ]] || return 1
     case $s in
         *G) [[ ${s%G} =~ ^[0-9]+$ ]] && echo $(( 10#${s%G} * 1024 )) ;;
         *M) [[ ${s%M} =~ ^[0-9]+$ ]] && echo $(( 10#${s%M} )) ;;
@@ -9299,29 +9531,50 @@ detect_container() {
 swapfile_active() { swapon --noheadings --show=NAME 2>/dev/null | grep -qxF "$SWAPFILE"; }
 
 # ---- /etc/fstab --------------------------------------------------------------
-fstab_has_swapfile() { awk -v f="$SWAPFILE" '$1 == f { found = 1 } END { exit !found }' /etc/fstab 2>/dev/null; }
+# 0 表示已有条目，1 表示没有，2 表示无法读取。
+fstab_has_swapfile() {
+    local found
+    [[ ! -L /etc/fstab && -f /etc/fstab ]] || return 2
+    found=$(awk -v f="$SWAPFILE" '$1 == f && $3 == "swap" { print 1; exit }' /etc/fstab) || return 2
+    [[ $found == 1 ]]
+}
 
 backup_fstab() {
-    [[ -f /etc/fstab ]] || return 0
     local b
-    b="/etc/fstab.bak.$(date +%Y%m%d_%H%M%S)"
-    cp -a /etc/fstab "$b" && info " 已备份 /etc/fstab -> $b"
+    [[ ! -L /etc/fstab && -f /etc/fstab ]] || return 1
+    b=$(mktemp /etc/fstab.bak."$(date +%Y%m%d_%H%M%S)".XXXXXXXX) || return 1
+    if ! cp -a /etc/fstab "$b"; then
+        rm -f -- "$b"
+        return 1
+    fi
+    info " 已备份 /etc/fstab -> $b"
 }
 
 fstab_add_swapfile() {
     fstab_has_swapfile && return 0
-    backup_fstab
-    printf '%s none swap sw 0 0\n' "$SWAPFILE" >> /etc/fstab
+    (( $? == 1 )) || return 1
+    rewrite_fstab add
 }
 
 fstab_remove_swapfile() {
-    fstab_has_swapfile || return 0
-    backup_fstab
+    fstab_has_swapfile || { [[ $? == 1 ]] && return 0; return 1; }
+    rewrite_fstab remove
+}
+
+rewrite_fstab() {
     local tmp
-    tmp=$(mktemp) || return 1
-    # 只删第一列正好是 /swapfile 的行；用 cat 写回，保留原文件的权限和属主
-    awk -v f="$SWAPFILE" '$1 != f' /etc/fstab > "$tmp" && cat "$tmp" > /etc/fstab
-    rm -f -- "$tmp"
+    backup_fstab || return 1
+    tmp=$(mktemp /etc/fstab.tmp.XXXXXXXX) || return 1
+    # 同目录保留原权限，逐行输出也会补齐缺失的末尾换行。
+    if ! cp -a /etc/fstab "$tmp" ||
+       ! awk -v f="$SWAPFILE" -v action="$1" '
+           action == "add" || $1 != f || $3 != "swap"
+           END { if (action == "add") print f " none swap sw 0 0" }
+       ' /etc/fstab > "$tmp" ||
+       ! mv -fT -- "$tmp" /etc/fstab; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -9374,7 +9627,15 @@ make_file() {
 
 # remove_swapfile：关闭并删除 /swapfile，同时去掉 fstab 里的那一行
 remove_swapfile() {
-    if [[ ! -e $SWAPFILE ]] && ! fstab_has_swapfile; then
+    local was_active=0
+    if [[ -L $SWAPFILE || ( -e $SWAPFILE && ! -f $SWAPFILE ) ]]; then
+        warn "$SWAPFILE 不是普通文件，拒绝删除。"
+        return 1
+    fi
+    local entry_status=0
+    fstab_has_swapfile || entry_status=$?
+    (( entry_status < 2 )) || return 1
+    if [[ ! -e $SWAPFILE && $entry_status == 1 ]]; then
         info " 没有 $SWAPFILE，无需删除。"
         if [[ -n $(swapon --noheadings --show 2>/dev/null) ]]; then
             info " 系统里的其他 swap（分区、zram 等）不是本脚本创建的，没有改动。"
@@ -9393,10 +9654,20 @@ remove_swapfile() {
         fi
         step "正在关闭 $SWAPFILE（里面的数据会移回内存，可能需要一点时间）..."
         swapoff "$SWAPFILE" || { warn "swapoff 失败，没有做任何修改。"; return 1; }
+        was_active=1
+    elif [[ -f $SWAPFILE && $(blkid -p -s TYPE -o value "$SWAPFILE" 2>/dev/null) != swap ]]; then
+        warn "无法确认 $SWAPFILE 是 swap 文件，拒绝删除。"
+        return 1
     fi
 
-    fstab_remove_swapfile
-    rm -f -- "$SWAPFILE"
+    if ! fstab_remove_swapfile; then
+        warn "更新 /etc/fstab 失败，保留 $SWAPFILE。"
+        if (( was_active )); then
+            swapon "$SWAPFILE" || warn "重新启用 $SWAPFILE 失败，请手动检查。"
+        fi
+        return 1
+    fi
+    rm -f -- "$SWAPFILE" || return 1
     ok "已删除 $SWAPFILE"
 }
 
@@ -9428,7 +9699,10 @@ add_swap() {
         return 1
     fi
 
-    if [[ -e $SWAPFILE ]] || fstab_has_swapfile; then
+    local entry_status=0
+    fstab_has_swapfile || entry_status=$?
+    (( entry_status < 2 )) || return 1
+    if [[ -e $SWAPFILE || -L $SWAPFILE || $entry_status == 0 ]]; then
         step "先删除现有的 $SWAPFILE ..."
         remove_swapfile || return 1
     fi
@@ -9451,7 +9725,7 @@ add_swap() {
         fi
     fi
 
-    fstab_add_swapfile
+    fstab_add_swapfile || { warn "$SWAPFILE 已启用，但写入 /etc/fstab 失败。"; return 1; }
     ok "已启用 $(human_mb "$mb") 的 $SWAPFILE，并写入 /etc/fstab，重启后自动生效。"
     swapon --show | sed "s/^/   /"
 }
@@ -9461,7 +9735,7 @@ add_swap() {
 # -----------------------------------------------------------------------------
 set_swappiness() {
     local v=${1:-} others
-    if [[ ! $v =~ ^[0-9]+$ ]] || (( 10#$v > 100 )); then
+    if [[ ! $v =~ ^0*[0-9]{1,3}$ ]] || (( 10#$v > 100 )); then
         warn "swappiness 必须是 0 到 100 之间的整数：$v"
         return 1
     fi
@@ -9663,7 +9937,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -10102,7 +10377,7 @@ DEBIAN_CODENAME="${VERSION_CODENAME:-}"
 if [ -z "$DEBIAN_CODENAME" ]; then
   if ! command -v lsb_release &> /dev/null; then
     log_warn "lsb_release 未安装，正在安装..."
-    apt-get update -qq
+    apt-get -o APT::Update::Error-Mode=any update -qq
     apt-get install -y lsb-release
   fi
   DEBIAN_CODENAME=$(lsb_release -sc)
@@ -10222,7 +10497,7 @@ fi
 
 # 更新系统并安装依赖
 log_info "更新软件包列表..."
-apt-get update -y
+apt-get -o APT::Update::Error-Mode=any update -y
 
 log_info "安装必要依赖..."
 apt-get install -y --no-install-recommends \
@@ -10256,7 +10531,7 @@ if ! wget -qO - https://dl.xanmod.org/archive.key | gpg --dearmor --yes -o "$tem
 fi
 
 # 验证密钥有效性
-if ! gpg --no-default-keyring --keyring "$temp_key" --list-keys &> /dev/null; then
+if ! gpg --show-keys --with-colons "$temp_key" 2>/dev/null | grep '^pub:' >/dev/null; then
   log_error "无效的 GPG 密钥格式"
   exit 1
 fi
@@ -10273,7 +10548,7 @@ echo "deb [signed-by=$keyring_path] http://deb.xanmod.org $DEBIAN_CODENAME main"
 info "   ${DIM}$(cat "$sources_list")$NC"
 
 log_info "更新软件包列表..."
-apt-get update
+apt-get -o APT::Update::Error-Mode=any update
 
 # 并非每个分支都提供所有级别（例如 x64v4 已停止单独构建），
 # 依次尝试 本级别 -> 更低级别 -> LTS，选第一个软件源里真实存在的包
@@ -10317,7 +10592,10 @@ log_info "正在应用网络优化配置..."
 
 sysctl_conf="/etc/sysctl.d/99-xanmod-optimizations.conf"
 
-cat > "$sysctl_conf" <<'EOF'
+if [[ -e $sysctl_conf || -L $sysctl_conf ]]; then
+  log_warn "已保留现有配置 $sysctl_conf，跳过写入和加载。"
+else
+  cat > "$sysctl_conf" <<'EOF'
 # XanMod 网络优化配置
 
 # TCP BBR 拥塞控制算法
@@ -10368,11 +10646,12 @@ vm.swappiness = 60
 vm.vfs_cache_pressure = 50
 EOF
 
-# 应用配置。当前还在旧内核上，个别参数可能暂不支持，失败不应中断脚本，重启后会自动生效
-if sysctl -p "$sysctl_conf" >/dev/null; then
-  log_ok "网络优化配置已应用"
-else
-  log_warn "部分参数在当前内核上未能应用，重启进入 XanMod 内核后会自动生效"
+  # 应用配置。当前还在旧内核上，个别参数可能暂不支持，失败不应中断脚本，重启后会自动生效
+  if sysctl -p "$sysctl_conf" >/dev/null; then
+    log_ok "网络优化配置已应用"
+  else
+    log_warn "部分参数在当前内核上未能应用，重启进入 XanMod 内核后会自动生效"
+  fi
 fi
 
 # 显示已安装的内核
@@ -10410,7 +10689,7 @@ cat <<'__LT_PAYLOAD_END__'
 # Debian / Ubuntu 会把补丁移植回旧版本号，所以先按发行版的软件包版本判断。
 #
 # 返回码（与旧版保持一致）：
-#   0 = 不受影响   1 = 受影响   2 = 未找到 sshd/ssh   3 = 无法解析版本号
+#   0 = 不受影响   1 = 受影响   2 = 未找到 sshd   3 = 无法判断版本
 
 # >>> lib/ui.sh >>>
 # 终端外观与提问（由 build.sh 从 lib/ui.sh 同步到各脚本，要修改请改 lib/ui.sh 再运行 bash build.sh）。
@@ -10487,7 +10766,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -10657,48 +10937,54 @@ declare -A FIXED_PKG=(
   [ubuntu:noble]="1:9.6p1-3ubuntu13.3"
 )
 
-# 1) 发行版软件包版本（有补丁移植信息，最准确）
-if [ -r /etc/os-release ] && command -v dpkg-query >/dev/null 2>&1; then
-  distro=$( . /etc/os-release; echo "${ID:-}:${VERSION_CODENAME:-}" )
-  pkg_ver=$(dpkg-query -W -f='${Version}' openssh-server 2>/dev/null)
+find_sshd() {
+  command -v sshd 2>/dev/null || { [[ -x /usr/sbin/sshd ]] && echo /usr/sbin/sshd; }
+}
+
+check_sshd() {
+  local distro=$1 fixed pkg pkg_ver sshd_bin version_str major minor v
   fixed=${FIXED_PKG[$distro]:-}
-  if [ -n "$pkg_ver" ] && [ -n "$fixed" ]; then
-    if dpkg --compare-versions "$pkg_ver" lt "$fixed"; then
+  if [[ -n $fixed ]] && pkg=$(dpkg-query -W -f='${Status}\t${Version}' openssh-server 2>/dev/null) &&
+     [[ $pkg == *' ok installed'$'\t'?* ]]; then
+    pkg_ver=${pkg#*$'\t'}
+    if dpkg --compare-versions "$pkg_ver" ge "$fixed"; then
+      result on "不受影响：已安装 openssh-server $pkg_ver（$distro 已包含修复）"
+      return 0
+    elif [[ $? == 1 ]]; then
       result danger "受影响：openssh-server $pkg_ver（$distro 的修复版本为 $fixed），请执行 apt update && apt install openssh-server"
-      exit 1
+      return 1
     fi
-    result on "不受影响：openssh-server $pkg_ver（$distro 已包含修复）"
-    exit 0
+    result warn "无法比较 openssh-server 版本：$pkg_ver"
+    return 3
   fi
-fi
 
-# 2) 退回按上游版本号判断；优先看服务端 sshd，没有再看 ssh 客户端
-sshd_bin=$(command -v sshd 2>/dev/null || true)
-[ -z "$sshd_bin" ] && [ -x /usr/sbin/sshd ] && sshd_bin=/usr/sbin/sshd
-if [ -n "$sshd_bin" ]; then
+  if ! sshd_bin=$(find_sshd) || [[ -z $sshd_bin ]]; then
+    result warn "未找到 sshd，无法用 SSH 客户端版本判断服务端"
+    return 2
+  fi
   # 旧版 sshd 不认识 -V，但会在用法说明的第一行打印版本号
-  version_str=$("$sshd_bin" -V 2>&1)
-elif command -v ssh >/dev/null 2>&1; then
-  version_str=$(ssh -V 2>&1)
-else
-  result warn "未找到 sshd 或 ssh"
-  exit 2
-fi
+  version_str=$("$sshd_bin" -V 2>&1) || true
+  if [[ ! $version_str =~ OpenSSH_([0-9]+)\.([0-9]+) ]]; then
+    result warn "无法解析版本号：$version_str"
+    return 3
+  fi
+  major=${BASH_REMATCH[1]}
+  minor=${BASH_REMATCH[2]}
+  v=$(( major * 100 + minor ))
 
-if [[ ! $version_str =~ OpenSSH_([0-9]+)\.([0-9]+) ]]; then
-  result warn "无法解析版本号：$version_str"
-  exit 3
-fi
-major=${BASH_REMATCH[1]}
-minor=${BASH_REMATCH[2]}
-v=$(( major * 100 + minor ))
+  if (( v < 404 || (v >= 805 && v < 908) )); then
+    result danger "受影响：OpenSSH $major.$minor（若发行版已移植补丁，这可能是误报）"
+    return 1
+  fi
+  result on "不受影响：OpenSSH $major.$minor"
+  return 0
+}
 
-if (( v < 404 || (v >= 805 && v < 908) )); then
-  result danger "受影响：OpenSSH $major.$minor（若发行版已移植补丁，这可能是误报）"
-  exit 1
+distro=:
+if [[ -r /etc/os-release ]]; then
+  distro=$( . /etc/os-release; echo "${ID:-}:${VERSION_CODENAME:-}" )
 fi
-result on "不受影响：OpenSSH $major.$minor"
-exit 0
+check_sshd "$distro"
 __LT_PAYLOAD_END__
 }
 
@@ -11037,12 +11323,19 @@ elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
 	cg_quota=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null)
 	cg_period=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null)
 fi
-# v1 的 memsw 是「内存+交换」合计上限，减去内存上限才是交换上限
+# v1 的 memsw 同时包含内存和交换。两次读取有时间差，负差值按 0 显示。
+memsw_delta() {
+	case "$1" in ''|*[!0-9]*) return 0 ;; esac
+	case "$2" in ''|*[!0-9]*) return 0 ;; esac
+	if [ "$1" -gt "$2" ]; then printf '%s' "$(( $1 - $2 ))"; else printf '0'; fi
+}
 if [ "$cgver" = 1 ]; then
-	case "$cg_swap_limit$cg_mem_limit" in
-		*[!0-9]*) ;;
-		*) [ "$cg_swap_limit" -gt "$cg_mem_limit" ] && cg_swap_limit=$(( cg_swap_limit - cg_mem_limit )) ;;
+	# 内核用接近 LONG_MAX 的页对齐值表示无限制，不能将两个无限额相减为 0。
+	case "$cg_swap_limit" in
+		9223372036854??????) cg_swap_limit='' ;;
+		*) cg_swap_limit=$(memsw_delta "$cg_swap_limit" "$cg_mem_limit") ;;
 	esac
+	cg_swap_used=$(memsw_delta "$cg_swap_used" "$cg_mem_used")
 fi
 
 cores=$(nproc 2>/dev/null)
@@ -11112,10 +11405,10 @@ swapinfo=$(awk -v lim="$cg_swap_limit" -v used="$cg_swap_used" '
 		host = t * 1024
 		L = n(lim)
 		if (L == 0) exit
-		if (L > 0 && L < host) {
+		if (L > 0 && L <= host) {
 			tot = L
 			U = n(used)
-			if (U < 0 || U > L) U = 0
+			if (U < 0) exit
 		} else {
 			tot = host
 			U = (t - f) * 1024
@@ -11310,6 +11603,7 @@ fi
 __LT_PAYLOAD_END__
 }
 
+# @@LT_PAYLOADS_END@@
 
 # -----------------------------------------------------------------------------
 usage() {

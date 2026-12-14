@@ -90,7 +90,8 @@ ask_yn() {
         return
     fi
     while (( HAVE_TTY )); do
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || break
+        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
+        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
         reply=$READ_LINE
         [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
         printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
@@ -284,8 +285,15 @@ if [ -x "$GO_BIN" ]; then
   ask_yn "是否替换为 go$GO_VERSION？" n || { info " 保留现有安装，没有做任何修改。"; exit 0; }
 fi
 
-temp_dir=$(mktemp -d)
-trap 'rm -rf "$temp_dir"' EXIT
+temp_dir=$(mktemp -d "$INSTALL_DIR/.go-install.XXXXXXXX")
+cleanup_go() {
+  if [[ -e $temp_dir/previous || -L $temp_dir/previous ]]; then
+    warn "旧安装保留在 $temp_dir/previous，请检查后手动恢复。"
+  else
+    rm -rf -- "$temp_dir"
+  fi
+}
+trap cleanup_go EXIT
 
 package="go$GO_VERSION.$ARCH.tar.gz"
 url="https://dl.google.com/go/$package"
@@ -296,22 +304,17 @@ curl -fL --progress-bar -o "$temp_dir/$package" "$url" || die "下载失败：$u
 # 官方 .sha256 文件里只有哈希值，没有文件名，需要拼成 "哈希  文件名" 再校验
 step "验证文件完整性 ..."
 expected=$(curl -fsSL "$url.sha256") || die "无法下载校验文件"
-(cd "$temp_dir" && echo "$expected  $package" | sha256sum -c --quiet -) \
+[[ $expected =~ ^[[:xdigit:]]{64}$ ]] || die "校验文件格式无效"
+(cd "$temp_dir" && printf '%s  %s\n' "$expected" "$package" | sha256sum -c --quiet -) \
   || die "校验和不匹配！文件可能损坏或被篡改"
 
-# 官方建议：先删除旧目录再解压，避免新旧文件混在一起
-step "正在安装到 $INSTALL_DIR/go ..."
-rm -rf "$INSTALL_DIR/go"
-tar -C "$INSTALL_DIR" -xzf "$temp_dir/$package"
-
-cat > "$PROFILE_SNIPPET" <<'EOF'
-# Go 环境变量（由 golong.sh 生成）
-export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin"
-EOF
-chmod 644 "$PROFILE_SNIPPET"
-
-step "验证安装 ..."
-"$GO_BIN" version | sed 's/^/   /'
+# 在同一文件系统的空目录中解压并验证，失败时不动旧安装。
+step "验证新版本 ..."
+tar -C "$temp_dir" -xzf "$temp_dir/$package"
+staged_go="$temp_dir/go/bin/go"
+version=$(GOROOT="$temp_dir/go" GOTOOLCHAIN=local "$staged_go" version)
+[[ $version == "go version go$GO_VERSION "* ]] || die "解压后的 Go 版本不匹配"
+info "   $version"
 
 # 用 go run 跑一个单文件程序，模块模式下不需要 go.mod
 cat > "$temp_dir/hello.go" <<'EOF'
@@ -323,7 +326,31 @@ func main() {
 	fmt.Println("Go 安装成功！")
 }
 EOF
-GOCACHE="$temp_dir/cache" GOPATH="$temp_dir/gopath" "$GO_BIN" run "$temp_dir/hello.go" | sed 's/^/   /'
+GOROOT="$temp_dir/go" GOTOOLCHAIN=local GOCACHE="$temp_dir/cache" GOPATH="$temp_dir/gopath" \
+  "$staged_go" run "$temp_dir/hello.go" | sed 's/^/   /'
+
+step "正在安装到 $INSTALL_DIR/go ..."
+if [[ -e $INSTALL_DIR/go || -L $INSTALL_DIR/go ]]; then
+  [[ -x $GO_BIN ]] || die "目标路径已有非标准安装，请先检查 $INSTALL_DIR/go"
+  mv -T -- "$INSTALL_DIR/go" "$temp_dir/previous"
+fi
+if ! mv -T -- "$temp_dir/go" "$INSTALL_DIR/go"; then
+  if [[ -e $temp_dir/previous || -L $temp_dir/previous ]]; then
+    mv -T -- "$temp_dir/previous" "$INSTALL_DIR/go" || die "恢复旧安装失败"
+  fi
+  die "安装新版本失败"
+fi
+rm -rf -- "$temp_dir/previous"
+
+if [[ ! -e $PROFILE_SNIPPET && ! -L $PROFILE_SNIPPET ]]; then
+  cat > "$PROFILE_SNIPPET" <<'EOF'
+# Go 环境变量（由 golong.sh 生成）
+export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin"
+EOF
+  chmod 644 "$PROFILE_SNIPPET"
+else
+  info "   已保留 $PROFILE_SNIPPET，请确认 PATH 包含 $INSTALL_DIR/go/bin。"
+fi
 
 printf '\n'
 ok "安装完成！"

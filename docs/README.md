@@ -16,7 +16,7 @@
 | **在线版** `menu.sh` | 想每次都用最新版 | 只有菜单本身。选中某个功能时才从仓库下载对应的子脚本到临时目录，退出时自动删除 |
 | **克隆仓库** | 想先读代码、或者自己修改 | 在仓库目录里运行时直接用本地文件，不联网 |
 
-菜单查找子脚本的顺序是：本地仓库 → 整合版内置 → 从 GitHub 下载。菜单顶部「脚本」一行会显示当前用的是哪一种。
+`linux-tools.sh` 只使用内置的项目脚本，即使旁边有同名文件也不会加载。开发时运行 `menu.sh`，它先查找同目录的本地脚本，缺少时才通过 HTTPS 下载。请从可信目录运行。第三方脚本和软件安装仍需要联网。
 
 ## 菜单预览
 
@@ -153,7 +153,7 @@ sudo bash Debian/clear.sh --yes       # 不提问，按默认选中项清理（�
 - 建议大小：内存 ≤2G 取 2 倍，≤8G 取 1 倍，更大取 4G，也可以自己填（`1G`、`512M`、纯数字按 MB）。
 - 已有 `/swapfile` 时可以直接改成新的大小。创建前会检查磁盘空间，创建后至少给系统留 1G。
 - 删除时只关闭 `/swapfile`，swap 分区和 zram 不受影响；swap 里的数据比可用内存多时会先提醒。
-- 修改 `/etc/fstab` 前先备份，只改 `/swapfile` 那一行。
+- 修改 `/etc/fstab` 前先备份，只删除 `/swapfile` 对应的 swap 条目。无法确认文件用途时拒绝删除。调整大小会先移除旧 Swap，新建失败时需手动重新创建。
 - swappiness 保存在 `/etc/sysctl.d/99-zz-swappiness.conf`。
 - 支持 ext4、xfs、btrfs（自动关闭写时复制）。不支持 zfs，也不能在 OpenVZ / LXC 等容器里添加 swap。
 
@@ -180,7 +180,7 @@ bash <(wget -qO- https://raw.githubusercontent.com/VOfficial404/Linux-tools/main
 - 先选好分支再开始改动系统，在选择界面退出不会做任何修改。
 - 会执行一次完整的系统升级（`dist-upgrade`），没有交换空间时创建 1G 的 `/swapfile`。
 - 按 CPU 支持的指令集自动选择 x64v1 到 x64v4，可以选择 LTS / MAIN / RT 分支。所选的包在软件源里不存在时，自动退到更低的级别或 LTS。
-- 网络参数写在 `/etc/sysctl.d/99-xanmod-optimizations.conf`，不需要时删掉这个文件即可。
+- 网络参数写在 `/etc/sysctl.d/99-xanmod-optimizations.conf`，已有文件会保留并跳过加载。
 - 装完需要重启才会使用新内核。在容器里和非 x86_64 架构上菜单会直接提示不可用。
 
 </details>
@@ -196,8 +196,8 @@ bash <(wget -qO- https://raw.githubusercontent.com/VOfficial404/Linux-tools/main
 |:-:|---|
 | 0 | 不受影响 |
 | 1 | 受影响，请升级：`apt update && apt install openssh-server` |
-| 2 | 系统里没有 sshd / ssh，无需处理 |
-| 3 | 无法识别版本，请手动执行 `sshd -V` 查看 |
+| 2 | 未找到 sshd，不能从客户端版本判断服务端状态 |
+| 3 | 无法确认版本，请检查 `openssh-server` 软件包和 `sshd -V` 输出 |
 
 ```bash
 sudo bash ssh-check.sh
@@ -210,33 +210,29 @@ sudo bash ssh-check.sh
 
 <br>
 
-- 不改 `/etc/ssh/sshd_config` 本身，只写一个单独的文件 `/etc/ssh/sshd_config.d/00-linux-tools-keyonly.conf`：
+- 登录策略写入 `/etc/ssh/sshd_config.d/00-linux-tools-keyonly.conf`。主配置缺少加载该目录的 `Include` 时，脚本也会备份并修改 `/etc/ssh/sshd_config`。独立配置的内容如下。
 
   ```
   PubkeyAuthentication yes
   PasswordAuthentication no
   KbdInteractiveAuthentication no
   PermitEmptyPasswords no
-  PermitRootLogin prohibit-password   # 可选：只允许密钥 / 完全禁止 / 不修改
+  PermitRootLogin prohibit-password   # 也可禁止 root 登录，或写入当前生效值
   ```
 
   文件名用 `00` 开头，是因为 sshd 只认同一选项第一次出现的值，这样能排在云服务器上 cloud-init 写的 `50-cloud-init.conf`（里面常有 `PasswordAuthentication yes`）前面。
 - **不会**设置 `UsePAM no`：Debian 上关掉 PAM，登录面板（motd）、资源限制、systemd 登录会话都会失效。关掉 `KbdInteractiveAuthentication` 就足以让 PAM 不再询问密码。网上教程里的 `ChallengeResponseAuthentication` 是它的旧名字。
 - 应用前会列出每个用户有几把公钥。没有任何公钥时拒绝执行；当前使用的用户没有公钥时会警告并再确认一次。
-- 写入后先用 `sshd -t` 检查语法、用 `sshd -T` 确认真的生效，不对就自动撤销；最后用 `systemctl reload ssh`，已连着的会话不会断开。
+- 写入后先用 `sshd -t` 检查语法，再用 `sshd -T` 核对全局配置，随后尝试重载服务。校验或重载失败时尝试还原磁盘文件。`Match` 规则可能改变特定用户或来源的实际结果。
 - 菜单里可以直接粘贴公钥添加到某个用户的 `authorized_keys`，权限会自动设好。
 
 > [!IMPORTANT]
-> 应用后**先不要关闭当前的 SSH 窗口**，另开一个终端确认密钥能登录。万一登不上，在原窗口或服务商的 VNC / 控制台执行：
->
-> ```bash
-> rm -f /etc/ssh/sshd_config.d/00-linux-tools-keyonly.conf && systemctl reload ssh
-> ```
+> 应用后**先不要关闭当前的 SSH 窗口**，另开一个终端确认密钥能登录。如需撤销，在原窗口或服务商控制台进入仓库，运行下方的 `--restore`。它会尝试移除工具的独立配置并重载服务。新增的 `Include` 会保留，请核对主配置备份和其他登录规则，确认新连接可用。
 
 ```bash
 sudo bash Debian/ssh-keyonly.sh            # 交互式菜单
 sudo bash Debian/ssh-keyonly.sh --status   # 查看当前生效的登录设置
-sudo bash Debian/ssh-keyonly.sh --restore  # 恢复原来的登录方式
+sudo bash Debian/ssh-keyonly.sh --restore  # 移除工具的独立配置并尝试重载
 ```
 
 </details>
@@ -247,9 +243,9 @@ sudo bash Debian/ssh-keyonly.sh --restore  # 恢复原来的登录方式
 <br>
 
 - 用 `hostnamectl set-hostname` 修改；没有 systemd 的环境改写 `/etc/hostname`。
-- 同步修改 `/etc/hosts` 里的 `127.0.1.1` 一行（先备份）。不改的话，每次用 `sudo` 都会提示 `unable to resolve host`。
-- 云服务器上的 cloud-init 默认会在重启时把主机名改回去。检测到时会询问是否写入 `preserve_hostname: true`。
-- 主机名只能包含字母、数字、`-` 和 `.`，大写会自动转成小写。
+- 脚本先改主机名，再备份 `/etc/hosts` 并更新 `127.0.1.1` 映射。如果文件是符号链接或挂载点，替换可能失败。此时主机名可能已生效，请手动核对映射，避免 `sudo` 提示 `unable to resolve host`。
+- cloud-init 可能在重启时还原主机名。脚本会询问是否写入 `preserve_hostname: true`，保留已有的 `99-linux-tools-hostname.cfg`。如提示保留手工配置，请核实重启后的主机名。
+- 主机名只能包含字母、数字、`-` 和 `.`，大写会自动转成小写。总长最多 64 字节，每段最多 63 字节。
 
 ```bash
 sudo bash Debian/hostname.sh           # 交互式输入
@@ -272,14 +268,14 @@ sudo bash Debian/hostname.sh web01     # 直接修改
 | Debian 13 | 6.12.113-1（DSA-6568-1） |
 | 上游 / XanMod | 5.10.272、5.15.223、6.1.190、6.6.159、6.12.113、6.18.56、7.2.10，7.3 及以上 |
 
-- **检测**：Debian 内核按 `uname -v` 里的真实包版本（如 `6.1.176-1`）对照 Debian 安全公告；XanMod 等内核按上游版本号判断。同时列出所有已安装的内核，装了修复版但没重启时会提示。
+- **检测**：Debian 内核按 `uname -v` 里的真实包版本（如 `6.1.176-1`）对照 Debian 安全公告；XanMod 等内核按上游版本号判断。宿主机上同时列出已安装的内核。返回 2 时，当前运行内核仍受影响，请核对启动项并在重启后复查。容器内不依据本地软件包推断宿主机的待重启状态。
 - **修复**：升级已安装的内核元包（`linux-image-amd64`、`linux-image-cloud-amd64`、`linux-xanmod-*` 等），然后重启。没配 Debian 安全更新源时会给出要加的那一行。
 - **临时缓解**（不用重启）：用 nftables 在 prerouting 最早阶段丢弃带 IP 选项的 IPv4 TCP 包，漏洞需要的选项就到不了 TCP 握手。正常流量几乎不带 IP 选项。开机自动加载（`lt-cve-2026-98432.service`）；`net.ipv4.tcp_migrate_req` 为 1 时会建议改成 0。升级并重启后可在菜单里移除。
 - 容器（LXC / OpenVZ）用的是宿主机内核，只能检测，修复要在宿主机上做。Ubuntu 会把补丁移植到旧版本号，脚本无法判断，请看 Ubuntu 安全公告。
 
 ```bash
 sudo bash Debian/cve-2026-98432.sh           # 交互式菜单
-sudo bash Debian/cve-2026-98432.sh --check   # 只检测：0 不受影响，1 受影响，2 等待重启，3 无法判断
+sudo bash Debian/cve-2026-98432.sh --check   # 只检测：0 不受影响，1 受影响，2 已装修复版，确认启动项后切换，3 无法判断
 sudo bash Debian/cve-2026-98432.sh --fix     # 不提问，升级内核（不自动重启）
 ```
 
@@ -299,18 +295,18 @@ sudo bash Debian/cve-2026-98432.sh --fix     # 不提问，升级内核（不自
 | Debian sid | 7.3.4-1 |
 | 上游 / XanMod | 6.12.117、6.18.63、7.3.4，7.4 及以上；5.10 ~ 6.6、7.2 分支上游还没有修复版 |
 
-- **检测**：先在正在运行的内核的 changelog（`/usr/share/doc/linux-image-$(uname -r)/changelog.gz`）里找 CVE 编号和补丁标题，找到就算已修复；找不到再按版本号判断（Debian 内核用 `uname -v` 里的包版本对照安全公告，XanMod 等按上游版本号）。同时列出所有已安装的内核，装了修复版但没重启时会提示。
+- **检测**：Debian 根据 `uname -v` 中的运行构建判断，仅当本机已安装包与该构建版本一致时，才采信该包的 changelog。XanMod 等按上游版本号判断。宿主机上同时列出已安装的内核。返回 2 时，当前运行内核仍受影响，请核对启动项并在重启后复查。容器内不依据本地软件包推断宿主机的待重启状态。
 - **触发条件**：竞态需要两个 CPU 同时处理收包。脚本会检查 CPU 数、每块网卡的接收队列数和 RPS。单 CPU，或者网卡全是单接收队列、没开 RPS 时，本机不满足触发条件（仍建议升级）。
 - **修复**：升级已安装的内核元包，然后重启。没配 Debian 安全更新源时会给出要加的那一行；backports 内核目前没有修复版。
 - **临时缓解**（不用重启，二选一或都用）：
   - **关闭 SYN cookie**：`net.ipv4.tcp_syncookies = 0`，写入 `/etc/sysctl.d/99-linux-tools-cve-2026-99288.conf`。挡住已公开的触发路径，但 SYN flood 时不再有 SYN cookie 兜底，漏洞本身还在。这个设置按网络命名空间生效，Docker、LXC 容器要各自设置：脚本会顺带改正在运行的容器（重启后恢复），长期要写进容器配置（如 `docker run --sysctl net.ipv4.tcp_syncookies=0`）。
   - **单接收队列**：用 `ethtool -L` 把网卡减到 1 个接收队列，并关掉 RPS / RFS，竞态无从发生，覆盖所有触发路径。代价是所有收包都在一个 CPU 上，流量大的机器会损失吞吐；部分网卡驱动改队列数时会重置网卡，SSH 可能断开几秒。开机由 `lt-cve-2026-99288-rxq.service` 重新应用，原来的设置记在 `/etc/linux-tools/`，移除时恢复。
-- arm64 等弱内存序架构上，据报道还需要第二个补丁 `5b5d8f351dd9`（net: restore refcount ordering for lockless socket access），目前的修复版内核里还没有，脚本会提示。
-- 容器（LXC / OpenVZ）用的是宿主机内核，只能检测，修复要在宿主机上做。Ubuntu 会把补丁移植到旧版本号，changelog 里没写时脚本无法判断，请看 Ubuntu 安全公告或执行 `pro fix CVE-2026-99288`。
+- 对 arm64 等非 x86 架构，如果只能确认主补丁，检测返回 3。请核对发行版是否包含所需的额外补丁。
+- 容器（LXC / OpenVZ）用的是宿主机内核，只能检测，修复要在宿主机上做。Ubuntu 会把补丁移植到旧版本号，当前脚本无法确认运行构建的修复状态，请看 Ubuntu 安全公告或执行 `pro fix CVE-2026-99288`。
 
 ```bash
 sudo bash Debian/cve-2026-99288.sh           # 交互式菜单
-sudo bash Debian/cve-2026-99288.sh --check   # 只检测：0 不受影响，1 受影响，2 等待重启，3 无法判断
+sudo bash Debian/cve-2026-99288.sh --check   # 只检测：0 不受影响，1 受影响，2 已装修复版，确认启动项后切换，3 无法判断
 sudo bash Debian/cve-2026-99288.sh --fix     # 不提问，升级内核（不自动重启）
 ```
 
@@ -353,7 +349,7 @@ sudo bash Debian/q.sh
 
 <br>
 
-安装到 `/usr/local/go`，PATH 写入 `/etc/profile.d/go.sh`，重新登录后生效。菜单里可以输入版本号，直接回车装官方最新稳定版。
+校验 SHA-256、解压并试运行成功后才替换 `/usr/local/go`。仅在 `/etc/profile.d/go.sh` 不存在时写入 PATH，已有文件请自行核对。菜单里可以输入版本号，直接回车装官方最新稳定版。
 
 ```bash
 sudo bash Debian/golong.sh                    # 最新稳定版
@@ -391,10 +387,10 @@ sudo bash Debian/docker.sh --uninstall                      # 卸载
 
 装好后，每次 SSH 登录会显示：
 
-- **logo**：4 种可选，彩色或黑白、40×20 或 32×16。安装前会先预览。彩色版需要终端支持 256 色。只会保留一个，换新的时旧的会被删除（以前手动装的小写 `20-dsh-*` 也会一起处理）。
+- **logo**：4 种可选，彩色或黑白、40×20 或 32×16。安装前会先预览。彩色版需要终端支持 256 色。新文件安装成功后再清理其他标准 logo，包括对应的小写名称。自定义后缀的文件会保留。
 - **系统信息面板**（`25-sysinfo`）：系统版本、开机时长、负载、内存、交换、磁盘占用条、TCP 连接、网卡流量、最近 5 次 SSH 登录。在容器里会按 cgroup 限额显示内存和 CPU。
 
-子菜单还可以隐藏 Debian 默认的内核版本行和 `/etc/motd` 免责声明（原文件会先备份）、预览效果，以及一键卸载恢复默认。
+隐藏默认内容时，先检查 `/etc/motd` 与独立备份 `/etc/motd.bak-linux-tools` 的内容一致。备份失败或冲突会中止。卸载时若已有新的非空登录信息，脚本会保留两个文件并提示手动核对。
 
 Debian 13 默认没有 `last` 命令，面板里的登录记录需要先安装：
 
@@ -445,7 +441,7 @@ apt install wtmpdb libpam-wtmpdb
 
 | 变量 | 作用 |
 |---|---|
-| `LT_REPO_RAW` | 在线下载子脚本的地址，可以改成自己的 fork 或镜像，如 `https://raw.githubusercontent.com/<用户>/<仓库>/<分支>` |
+| `LT_REPO_RAW` | 仅支持 HTTPS 的在线子脚本地址，可以改成自己的 fork 或镜像，如 `https://raw.githubusercontent.com/<用户>/<仓库>/<分支>` |
 | `LT_ASCII=1` | 只用 ASCII 字符画线条、圆点和占用条（主菜单和各子脚本都生效） |
 | `LT_PLAIN=1` | 不用方向键菜单，改为列出全部条目、输入编号（主菜单和各子脚本都生效） |
 
@@ -508,7 +504,10 @@ sudo LT_ASCII=1 bash linux-tools.sh
 ├── menu.sh               # 在线版主菜单
 ├── build.sh              # 同步公共代码、生成 linux-tools.sh
 ├── ssh-check.sh
+├── tests/                # 离线回归测试，入口为 check.sh
+├── agent.md              # 维护交接与复验流程
 ├── docs/
+│   ├── REVIEW.md         # 审查记录与待验证事项
 │   └── README.md         # 使用说明（本文件）
 ├── lib/
 │   ├── ui.sh             # 公共的颜色、提问、排版函数
@@ -541,13 +540,15 @@ sudo LT_ASCII=1 bash linux-tools.sh
 bash build.sh
 ```
 
-它分两步：先把 `lib/` 的内容同步到各脚本的标记行之间，再重新生成整合版 `linux-tools.sh`。然后把改动一起提交。
+构建在临时目录同步公共代码并检查语法，通过后才更新源文件和整合版。新增子脚本时也要更新 `build.sh` 中的 `files` 清单。
 
-`build.sh` 只做文本处理，不需要 root，也不会修改系统。
+运行 `bash tests/check.sh` 可离线检查脚本语法、错误处理、打包内容和构建一致性。构建和测试都无需 root。测试使用模拟命令与临时文件，生产使用前仍需在可恢复的 Debian 环境验证。
+
+菜单检查下载内容的文件头和 Bash 语法，无法据此证明发布者身份。APT 安装会严格检查索引更新结果，其他软件源异常也可能导致中止。
 
 ## 兼容性
 
 - 为 Debian 12 和 Debian 13 编写，Ubuntu 等其他 apt 系发行版可能部分可用，但没有针对性处理。
-- 需要 bash 4 或更高版本，以及 `curl` 或 `wget`。
+- 需要 Bash 4 或更高版本。菜单下载优先使用 `curl`，只允许 HTTPS 跳转。只有 GNU Wget 时，菜单仅接受不跳转的 HTTPS 直链。使用短链接或其他需要跳转的地址时，请先安装 `curl`。
 - 菜单需要在交互式终端里运行。终端宽度至少 40 列，推荐 80 列以上。
 - 14–18 的第三方脚本运行时总是需要联网下载。
