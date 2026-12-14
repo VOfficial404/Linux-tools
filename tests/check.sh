@@ -20,12 +20,20 @@ if [[ $OSTYPE == linux* && $EUID != 0 ]]; then
     for f in menu.sh linux-tools.sh; do
         # 用本地文件模拟 README 的 Bash 进程替换，离线验证帮助页。
         output=$(timeout 5 bash <(cat -- "$f") --help </dev/null) || exit 1
-        [[ $output == *用法* ]] || { printf '%s 进程替换启动失败\n' "$f" >&2; exit 1; }
+        direct="bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/$f)"
+        [[ $output == *用法* && $output == *"$direct"* && $output != *'sudo bash '* ]] || {
+            printf '%s 进程替换帮助页没有给出可复用的命令\n' "$f" >&2; exit 1;
+        }
+        rc=0
+        output=$(timeout 5 bash <(cat -- "$f") </dev/null 2>&1) || rc=$?
+        [[ $rc == 1 && $output == *root* && $output == *"$direct"* && $output != *'/dev/fd/'* ]] || {
+            printf '%s 进程替换权限提示异常\n' "$f" >&2; exit 1;
+        }
         rc=0
         output=$(timeout 5 bash "$f" </dev/null 2>&1) || rc=$?
-        [[ $rc == 1 && $output == *root* ]] || { printf '%s 未拒绝普通用户\n' "$f" >&2; exit 1; }
+        [[ $rc == 1 && $output == *root* && $output == *"sudo bash $f"* ]] || { printf '%s 本地权限提示异常\n' "$f" >&2; exit 1; }
     done
-    printf 'Linux 入口验证通过，%d 个帮助页、2 个进程替换、2 个权限检查\n' "${#help_scripts[@]}"
+    printf 'Linux 入口验证通过，%d 个帮助页、2 个进程替换、4 个权限检查\n' "${#help_scripts[@]}"
 else
     printf '跳过入口验证，需以 Linux 普通用户运行\n'
 fi

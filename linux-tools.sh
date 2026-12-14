@@ -11691,9 +11691,20 @@ __LT_PAYLOAD_END__
 # @@LT_PAYLOADS_END@@
 
 # -----------------------------------------------------------------------------
+# 进程替换的路径只在当前进程中有效，不能用于提权后重新启动。
+launch_hint() {
+    if [[ -p $0 || $0 == /dev/fd/* || $0 == /dev/stdin ]]; then
+        local entry=menu.sh
+        if (( BUNDLED )); then entry=linux-tools.sh; fi
+        printf '在 root 的 Bash 中运行 bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/%s)' "$entry"
+    else
+        printf 'sudo bash %q' "$0"
+    fi
+}
+
 usage() {
     cat <<EOF
-用法: sudo bash ${0##*/}    打开交互式菜单
+用法: $(launch_hint)    打开交互式菜单
 
 操作: ↑↓ 或 j / k 选择，Enter 执行；也可以直接输入编号再按 Enter。q 退出，子菜单里 Esc 返回。
 
@@ -11708,7 +11719,7 @@ main() {
     case ${1:-} in
         -h|--help) usage; exit 0 ;;
     esac
-    [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
+    [[ $EUID -eq 0 ]] || die "需要 root 权限。$(launch_hint)"
     (( HAVE_TTY )) || die "需要在交互式终端里运行。"
 
     detect_system
