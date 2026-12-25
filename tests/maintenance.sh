@@ -45,6 +45,9 @@ step_usercache
 check '限制缓存遍历到同一文件系统' test "${args[*]}" = "find ${CACHE_DIRS[0]} -xdev -mindepth 1 -delete"
 
 load_fn swap parse_size
+load_fn swap inspect_swapfile
+load_fn swap stop_swapfile
+load_fn swap resume_swapfile
 load_fn swap remove_swapfile
 check '保留前导零及单位解析' test "$(parse_size 02GB)" = 2048
 check '拒绝会回绕到 64M 的大小' reject parse_size 18446744073709551680M

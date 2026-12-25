@@ -1,7 +1,7 @@
 # >>> lib/ui.sh >>>
 # 终端外观与提问（由 build.sh 从 lib/ui.sh 同步到各脚本，要修改请改 lib/ui.sh 再运行 bash build.sh）。
 # 每个脚本都要能单独下载运行，所以各自带一份。
-if [[ -t 1 ]]; then
+if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} && ${LT_PLAIN:-0} != 1 ]]; then
     BOLD=$'\033[1m'; DIM=$'\033[2m'; REV=$'\033[7m'; RED=$'\033[31m'; GREEN=$'\033[32m'
     YELLOW=$'\033[33m'; CYAN=$'\033[36m'; NC=$'\033[0m'
 else
@@ -36,90 +36,7 @@ die()  { printf ' %s%s %s%s\n' "$RED" "$G_ERR" "$*" "$NC" >&2; exit 1; }
 # step <文字>：一个处理步骤开始，如「正在下载 ...」
 step() { printf ' %s%s%s %s\n' "$CYAN" "$G_SEL" "$NC" "$*"; }
 
-# 一律从 /dev/tty 读，用 curl ... | bash 运行时也能正常提问
-HAVE_TTY=0
-{ : </dev/tty; } 2>/dev/null && HAVE_TTY=1
-
-# 方向键菜单需要真正的终端；否则（或设置了 LT_PLAIN=1）改为输入编号
-TUI=0
-if (( HAVE_TTY )) && [[ -t 1 && ${TERM:-dumb} != dumb && ${LT_PLAIN:-0} != 1 ]]; then
-    TUI=1
-fi
-
-# 从总控菜单 menu.sh 打开时，菜单里的「退出」实际是回到总控菜单
-BACK_LABEL='退出'
-[[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
-
-# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
-# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
-read_tty() {
-    local p=$1 e=()
-    READ_LINE=''
-    (( HAVE_TTY )) || return 1
-    if [[ ${TERM:-dumb} != dumb ]]; then
-        e=(-e)
-        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
-        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
-    fi
-    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
-}
-
-# ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
-ask_yn() {
-    local prompt=$1 def=$2 hint='y/N' reply=''
-    [[ $def == y ]] && hint='Y/n'
-    if (( ${ASSUME_YES:-0} )); then
-        [[ $def == y ]]
-        return
-    fi
-    while (( HAVE_TTY )); do
-        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
-        reply=$READ_LINE
-        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
-        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
-    done
-    reply=${reply:-$def}
-    [[ $reply =~ ^([Yy]|是) ]]
-}
-
-# ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
-ask_value() {
-    local prompt=$1 def=$2 re=$3 reply='' shown=''
-    [[ -n $def ]] && shown=" $DIM[$def]$NC"
-    while true; do
-        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
-        reply=${READ_LINE:-$def}
-        if [[ $reply =~ $re ]]; then
-            printf '%s' "$reply"
-            return
-        fi
-        printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
-    done
-}
-
-# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
-# 直接回车得到空（由调用方决定空值的含义）
-ask_secret() {
-    local p1 p2
-    while true; do
-        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
-        printf '\n' >&2
-        [[ -z $p1 ]] && { SECRET=''; return; }
-        if [[ ! $p1 =~ $2 ]]; then
-            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
-            continue
-        fi
-        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
-        printf '\n' >&2
-        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
-        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
-    done
-}
-
-pause() { printf '\n'; read -r -p " ${DIM}按回车返回...${NC}" _ </dev/tty || true; }
-
-clear_screen() { [[ -t 1 ]] && printf '\033[H\033[2J'; return 0; }
+clear_screen() { (( ${TUI:-0} )) && printf '\033[H\033[2J'; return 0; }
 
 # ---- 排版：中文按 2 列计算宽度，结果放进全局变量，避免反复开子进程 ----
 # text_width <文本>：显示宽度放进 WIDTH。文本里不能带颜色代码
@@ -135,7 +52,7 @@ text_width() {
               (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60) ||
               (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) ||
               (cp >= 0x20000 && cp <= 0x3fffd) )); then
-            (( WIDTH++ ))
+            WIDTH=$(( WIDTH + 1 ))
         fi
     done
 }
@@ -182,26 +99,37 @@ badge() {
     BADGE="$c$g $FIT$NC"
 }
 
-# 终端大小放进 TERM_ROWS / TERM_COLS；内容宽度 UI_W 最多 78 列
+# 窄窗口也按实际列数裁剪，末列留空，避免 SSH 终端自动换行。
 term_size() {
     local r='' c=''
-    read -r r c < <(stty size </dev/tty 2>/dev/null)
-    [[ $r =~ ^[0-9]+$ ]] && (( r >= 10 )) || r=24
-    [[ $c =~ ^[0-9]+$ ]] && (( c >= 40 )) || c=80
+    if (( ${HAVE_TTY:-0} )); then
+        read -r r c < <(stty size 2>/dev/null </dev/tty) || :
+    fi
+    [[ $r =~ ^[1-9][0-9]{0,3}$ ]] || r=${LINES:-24}
+    [[ $c =~ ^[1-9][0-9]{0,3}$ ]] || c=${COLUMNS:-80}
+    [[ $r =~ ^[1-9][0-9]{0,3}$ ]] || r=24
+    [[ $c =~ ^[1-9][0-9]{0,3}$ ]] || c=80
     TERM_ROWS=$r; TERM_COLS=$c
-    UI_W=$(( c - 1 )); (( UI_W > 78 )) && UI_W=78
-    TITLE_W=$(( UI_W - 38 )); (( TITLE_W > 24 )) && TITLE_W=24; (( TITLE_W < 14 )) && TITLE_W=14
+    UI_W=$(( c - 1 )); (( UI_W > 96 )) && UI_W=96
+    TITLE_W=$(( UI_W * 2 / 5 )); (( TITLE_W > 28 )) && TITLE_W=28
     return 0
 }
 
-# 页面顶部一行：◆ Linux-tools › 位置，放进 TITLE
+# 传入已经上色的说明行时，优先保留原样。只有溢出时才去掉颜色后截断。
+fit_line() {
+    local text=$1 plain=$1 re=$'\033''\[[0-9;]*m' max=${2:-$UI_W}
+    while [[ $plain =~ $re ]]; do plain=${plain/"${BASH_REMATCH[0]}"/}; done
+    fit "$plain" "$max"
+    if [[ $plain == "$FIT" ]]; then FIT=$text; fi
+    return 0
+}
+
 title_line() {
+    local label=${1:-${MENU_SOURCE:-系统工具}}
+    fit_line "$label" $(( ${UI_W:-78} - 18 ))
     TITLE=" $CYAN$G_LOGO$NC ${BOLD}Linux-tools$NC"
-    if [[ -n $1 ]]; then
-        TITLE+=" $DIM$G_ARROW$NC $BOLD$1$NC"
-    else
-        TITLE+=" ${DIM}工具箱 $G_DOT Debian 12 / 13$NC"
-    fi
+    [[ -z $FIT ]] || TITLE+=" $DIM$G_ARROW$NC $BOLD$FIT$NC"
+    return 0
 }
 
 # page <位置>：清屏，画出页面标题，用在每个功能开始时

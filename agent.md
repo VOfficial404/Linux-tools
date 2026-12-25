@@ -1,59 +1,63 @@
 # Linux-tools 维护交接
 
-本次审查从 `622e8d8` 开始。面向 Debian 12 和 13，交付物包括可单独运行的脚本、在线菜单和单文件整合版。运行说明见 [使用手册](docs/README.md)，改动、验证结果和未解决风险见 [审查记录](docs/REVIEW.md)。
+本轮基线为 `b37e204`。面向 Debian 12 和 13，正式运行入口是仓库根目录的 `menu.sh`、`linux-tools.sh`、`ssh-check.sh` 以及 `Debian/*.sh`。用法见[使用手册](docs/README.md)，已验证范围和剩余注意事项见[审查记录](docs/REVIEW.md)。
 
 ## 改动入口
 
-| 需求 | 修改位置 | 注意事项 |
+| 要修改的行为 | 源文件 | 维护要点 |
 |---|---|---|
-| 菜单、脚本来源、第三方入口、登录面板安装 | `menu.sh` | `# @@LT_PAYLOADS@@` 是打包插入点。在线版优先使用同目录文件，整合版的自有脚本仅从内置副本提取。 |
-| 显示、提问、按键与菜单导航 | `lib/ui.sh`、`lib/menu.sh` | `# >>> lib/… >>>` 到 `# <<< lib/… <<<` 之间由构建同步。修改库文件，保留各脚本的标记。 |
-| 系统维护和安装功能 | `Debian/*.sh`、`ssh-check.sh` | 保留独立运行方式、退出码、交互取消语义和失败提示。部分脚本没有 `set -e`，关键写入要显式检查结果。 |
-| 登录面板内容 | `update-motd/` | 目标解释器为 `/bin/sh`，用 Debian 的 `dash` 校验。 |
-| 打包和回归 | `build.sh`、`tests/` | 新增功能时同步打包清单、所需公共库、菜单分派和测试。`linux-tools.sh` 始终由构建生成。 |
+| 主菜单、只读预览、下载、登录面板安装 | `src/menu.sh` | 保留编号 1–16 和退出键 0。17、18 已移除。只读预览在分派前返回，不调用业务脚本。在线菜单优先读同目录脚本，整合版只用内置副本。 |
+| 终端排版和操作 | `lib/ui.sh`、`lib/input.sh`、`lib/menu.sh` | 按中文显示宽度计算。单独区分空行和 EOF。检查窄屏、纯文本、无色、Ctrl-D、刷新及返回。 |
+| 系统维护、软件安装 | `src/` 下同名模板 | 关键写入和服务变更显式检查结果。保留独立帮助与非交互用法，失败后只清理本次创建的文件。 |
+| Swap 与 XanMod | `lib/swap.sh`、`src/swap.sh`、`src/xanmod-kernel.sh` | 只有 Swap 管理入口可调整已有文件。`activate_swap` 返回 3 表示新文件已经启用但持久化失败，不能当作普通临时文件删除。 |
+| 软件卸载 | `lib/service.sh`、`src/docker.sh`、`src/singbox.sh` | 查询、停服、卸包和复查均成功才进入删除确认。数据和配置默认保留。残留清理需先排除仍有服务或其他安装来源的情况。 |
+| 内核维护与恢复 | `lib/kernel.sh`、`src/cve-*.sh` | 版本判断保留各自规则。恢复失败保留状态文件，提示用户核查。 |
+| 登录面板 | `update-motd/` | 由 `/bin/sh` 运行，用 dash 检查。 |
+| 构建与测试 | `build.sh`、`tests/`、`.github/workflows/check.yml` | 发布文件由模板生成。新增功能时同步清单、依赖顺序、菜单编号和回归。 |
 
-## 本地复验
+## 构建与复验
 
-在仓库根目录以普通用户运行。需要 Bash、GNU 常用命令及 awk。在 Linux 上还需要 `timeout` 和可写的临时目录。文件保留 LF。
+`src/` 模板第 2 行为 `exit 2 # @template`，防止未展开时直接执行。构建用 `# @include lib/名称.sh` 引入公共库。保留 `# @@LT_PAYLOADS@@`，它是整合版内置文件的插入位置。不要手工维护生成文件里的库副本。
+
+先验证现有发布文件是否同步时，直接执行 `bash tests/check.sh`。修改源码后在仓库根目录以普通用户执行以下命令。
 
 ```bash
 bash build.sh
 bash tests/check.sh
+LT_ASCII=1 LT_PLAIN=1 bash tests/check.sh
+bash linux-tools.sh --preview
 git diff --check
 git status --short
 ```
 
-`tests/check.sh` 会在临时副本里重建、逐个比对内置文件，并注入错误验证构建拒绝发布。只想验证现有提交时，先直接运行 `bash tests/check.sh`，避免先重建掩盖漏提交的整合版。正式提交前检查 `git diff --cached --check` 和 `git diff --cached --stat`，将源码、回归和对应的整合版一起提交。
+构建和回归需要 Bash、awk、GNU 常用命令以及可写的项目目录。使用 LF。检查会在临时目录只用源码从头生成，再次生成并逐文件比较，还会注入语法、依赖和打包分隔符错误。发布时将模板、公共库、测试、手册与全部生成文件一并提交。
 
-| 测试文件 | 定位失败时先看这里 |
+| 测试 | 覆盖范围 |
 |---|---|
-| `tests/clear-input.sh` | 日志容量、清理编号与模拟的 journalctl 参数 |
-| `tests/navigation.sh` | 方向键菜单和普通模式的编号、字母快捷键 |
-| `tests/maintenance.sh` | Swap 容量与签名、挂载表写入和备份、SSH 配置撤销、清理范围 |
-| `tests/hostname.sh` | hosts 替换和权限、部分失败提示、cloud-init 已有文件 |
-| `tests/installers.sh` | 下载摘要、替换失败恢复、软件源和配置写入 |
-| `tests/detection.sh` | 模拟服务端包状态、内核运行构建和容器场景 |
-| `tests/menu.sh` | 下载失败、整合版来源、登录面板和输入边界 |
+| `tests/ui.sh`、`tests/navigation.sh`、`tests/terminal.py` | 真实菜单的五种布局、快捷键、已移除编号、上传确认、Go 环境文件。Linux 伪终端覆盖两个入口的实际按键和缩放。 |
+| `tests/clear-input.sh`、`tests/cleanup-errors.sh` | 容量解析、传给日志工具的参数、预演、临时文件策略和部分失败汇总。 |
+| `tests/maintenance.sh`、`tests/swap-failures.sh` | Swap 权限、签名、挂载表、激活与回滚、XanMod 取消、SSH 配置恢复。 |
+| `tests/hostname.sh`、`tests/recovery.sh` | 同名重试、hosts 和 cloud-init、SSH 服务和网卡状态恢复。 |
+| `tests/installers.sh`、`tests/services.sh` | 软件源、安装失败、卸载和残留处理、配置与服务失败恢复。 |
+| `tests/detection.sh`、`tests/menu.sh` | 版本与容器判断、下载失败、17 个内置文件、登录面板和交互中断。 |
 
-部分测试按函数名或注释边界抽取源码。重命名时同步调整，并确认故障用例真的执行了目标分支。Windows 可能模拟符号链接，Linux 普通用户才运行帮助页和权限检查。
+部分测试按函数名和标记抽取脚本片段。移动函数时同步调整，确认失败桩实际被调用。Windows 环境可能模拟符号链接。帮助页、权限提示、进程替换和预览验证需要 Linux 普通用户，伪终端测试还需 Python 3 和 `/dev/ptmx`。
 
 ## 在已授权的 Debian 测试机复验
 
-先确认目标主机和登录身份。只传待测 Git 快照中的脚本、库和测试，不传 `.git`、本机 SSH 配置或真实服务数据。以普通用户在独立临时目录解包后运行以下命令。
+只传同一 Git 树中的 `build.sh`、`src/`、`lib/`、`tests/`、`update-motd/`、`Debian/` 及三个根目录入口。不要上传 `.git`、凭据或服务数据。用普通用户在独立临时目录解包，设置私有的 `HOME` 和 `TMPDIR`，用退出清理程序删除工作目录并检查结果。
 
 ```bash
 id -u
-bash --version | head -1
-command -v dash
-timeout 90 bash tests/check.sh
+timeout 125 bash tests/check.sh
 sha256sum linux-tools.sh
 ```
 
-核对退出码、跳过项、实际内置文件数和本地摘要。清理本次创建的目录并确认已删除。若构建不一致，检查源码和整合版是否来自同一个 Git 树，重新构建后再生成快照。不在共享主机上直接运行安装、重装、清理、换内核或 SSH 配置命令来验证回归。部分安装脚本不接受 `--help`，入口测试使用明确清单。
+核对退出码、跳过项、内置文件数和摘要。在共享主机只使用模拟回归和只读预览。真实安装、清理、换内核、网络和 SSH 变更需要独立可恢复环境。CI 为 Debian 12、13 各设一个任务，安装测试依赖后以普通用户运行 ShellCheck 和回归。
 
 ## 发布与恢复
 
-1. 复审暂存内容，排除测试主机信息、凭据、日志和临时目录。核实远端分支基线，无意外变更后普通推送，随后对比 `git rev-parse HEAD` 和 `git ls-remote origin refs/heads/main`。
-2. 若已发布代码需撤销，使用 `git revert <提交号>` 生成反向提交，重新验证整合版后再发布。仓库回退不会还原已运行脚本的服务器状态。
-3. 已变更的主机应先核查实际配置、备份和服务状态。SSH 变更保持原会话及控制台可用，另开会话确认登录。Swap 调整前确认可用内存和磁盘。主机名与 hosts、cloud-init 可能只完成部分修改，需要分别核对。
-4. 下一轮优先在有快照的 Debian 13 和 Debian 12 环境验证真实安装及恢复，核实上游公告和第三方发布物的可信来源。详见 [待核实事项](docs/REVIEW.md#部署前仍需核实)。
+1. 核对 `git diff --cached --check` 和 `git diff --cached --stat`，排除主机信息、日志、密钥和临时文件。已获发布授权时核实分支并正常推送，随后对比本地及远端提交号。
+2. 撤销已发布版本时优先使用 `git revert <提交号>` 并复测。回退仓库无法恢复已修改的服务器状态。
+3. SSH 变更时保留控制台及原会话，另开会话确认密钥可用。调整 Swap 前核对内存和新旧文件同时占用的磁盘空间。卸载中途失败时复查服务的启用和运行状态。
+4. 真实安装与恢复、第三方来源和安全公告需要独立核实，详见[部署前仍需核实](docs/REVIEW.md#部署前仍需核实)。

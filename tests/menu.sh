@@ -5,7 +5,7 @@ cd -- "$(dirname -- "$0")/.."
 work=$(mktemp -d "$PWD/.menu-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'printf "失败，菜单测试第 %s 行\n" "$LINENO" >&2' ERR
-source <(sed -n '/^payload_fn() /,/^# 子脚本输出前后的分隔线/p; /^remove_logos() /,/^do_motd() /{ /^do_motd() /!p; }; /^ask_port() /,/^}/p; /^dd_confirm() /,/^}/p' menu.sh)
+source <(sed -n '/^payload_fn() /,/^# 子脚本输出前后的分隔线/p; /^remove_logos() /,/^do_motd() /{ /^do_motd() /!p; }' menu.sh)
 warn() { :; }
 info() { :; }
 ok() { :; }
@@ -112,21 +112,21 @@ motd_uninstall
     do_go <<<$'golatest\n1.23.4' 2>/dev/null
 ) >/dev/null
 
-ask_value() { printf '00089'; }
-[[ $(ask_port test) == 89 ]]
-page() { :; }
-kv() { KV=''; }
-hostname() { return 1; }
-read_tty() { READ_LINE=yes; }
-G_ARROW='' RED='' BOLD=''
-require_failure dd_confirm test test >/dev/null
 source <(sed -n '/^memsw_delta() /,/^}/p' update-motd/25-sysinfo)
 [[ $(memsw_delta 1024 1024) == 0 && $(memsw_delta 620 600) == 20 ]]
 [[ $(memsw_delta 600 620) == 0 && -z $(memsw_delta '' 100) ]]
-source <(sed -n '/^ask_yn() /,/^}/p' lib/ui.sh)
+source <(sed -n '/^ask_yn() /,/^}/p; /^ask_value() /,/^}/p' lib/input.sh)
+source <(sed -n '/^ssh_config_status() /,/^}/p; /^read_args() /,/^}/p' menu.sh)
+[[ $(ssh_config_status <<<$'passwordauthentication no\nkbdinteractiveauthentication yes\nusepam yes') == warn* ]]
+[[ $(ssh_config_status <<<$'passwordauthentication no\nkbdinteractiveauthentication no') == on* ]]
+[[ $(ssh_config_status <<<'passwordauthentication no') == info* ]]
+[[ $(ssh_config_status <<<'passwordauthentication yes') == warn* ]]
 HAVE_TTY=1 ASSUME_YES=0 YELLOW=''
 read_tty() { return 1; }
 require_failure ask_yn test y
+rc=0; value=$(ask_value test 1 '^[0-3]$') || rc=$?
+[[ $rc == 2 && -z $value ]]
+require_failure read_args test
 read_tty() { READ_LINE=''; }
 ask_yn test y
 require_failure ask_yn test n

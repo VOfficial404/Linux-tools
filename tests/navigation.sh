@@ -12,7 +12,7 @@ menu_draw() { :; }
 warn() { :; }
 sleep() { :; }
 menu_reset
-for id in 1 8 9 10 18 c 0; do menu_item "$id" "item $id"; done
+for id in 1 8 9 10 16 c 0; do menu_item "$id" "item $id"; done
 read_key() {
     (( pos < ${#keys[@]} )) || return 1
     KEY=${keys[pos++]}
@@ -35,11 +35,11 @@ expect_choice 0 8 08
 expect_choice 0 9 009
 expect_choice 0 10 010
 expect_choice 0 c C
-expect_choice 0 18 18446744073709551617 18
+expect_choice 0 16 18446744073709551617 16
 expect_choice 1 8 0 8 enter
 expect_choice 1 10 0 1 0 enter
 expect_choice 1 c c enter
-expect_choice 1 18 1 0 1 enter 1 8 enter
+expect_choice 1 16 1 0 1 enter 1 6 enter
 expect_choice 1 10 1 0 1 bs enter
 expect_choice 1 0 q
 printf 'PASS 菜单前导零、超长编号、自定义快捷键和退格\n'

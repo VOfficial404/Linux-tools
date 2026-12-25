@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 由 build.sh 生成，请修改 src/swap.sh 和 lib/ 下的公共库。
 #
 # Swap 管理脚本（Debian 12 / 13）
 #
@@ -28,7 +29,7 @@ SYSCTL_FILE="/etc/sysctl.d/99-zz-swappiness.conf"
 # >>> lib/ui.sh >>>
 # 终端外观与提问（由 build.sh 从 lib/ui.sh 同步到各脚本，要修改请改 lib/ui.sh 再运行 bash build.sh）。
 # 每个脚本都要能单独下载运行，所以各自带一份。
-if [[ -t 1 ]]; then
+if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} && ${LT_PLAIN:-0} != 1 ]]; then
     BOLD=$'\033[1m'; DIM=$'\033[2m'; REV=$'\033[7m'; RED=$'\033[31m'; GREEN=$'\033[32m'
     YELLOW=$'\033[33m'; CYAN=$'\033[36m'; NC=$'\033[0m'
 else
@@ -63,90 +64,7 @@ die()  { printf ' %s%s %s%s\n' "$RED" "$G_ERR" "$*" "$NC" >&2; exit 1; }
 # step <文字>：一个处理步骤开始，如「正在下载 ...」
 step() { printf ' %s%s%s %s\n' "$CYAN" "$G_SEL" "$NC" "$*"; }
 
-# 一律从 /dev/tty 读，用 curl ... | bash 运行时也能正常提问
-HAVE_TTY=0
-{ : </dev/tty; } 2>/dev/null && HAVE_TTY=1
-
-# 方向键菜单需要真正的终端；否则（或设置了 LT_PLAIN=1）改为输入编号
-TUI=0
-if (( HAVE_TTY )) && [[ -t 1 && ${TERM:-dumb} != dumb && ${LT_PLAIN:-0} != 1 ]]; then
-    TUI=1
-fi
-
-# 从总控菜单 menu.sh 打开时，菜单里的「退出」实际是回到总控菜单
-BACK_LABEL='退出'
-[[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
-
-# read_tty <提示>：从终端读一行放进 READ_LINE（去掉首尾空白）。终端支持时用 readline，
-# 可以用 ← → Home End 移动光标修改，Ctrl-U 清空整行。读不到（没有终端、Ctrl-D）时返回 1
-read_tty() {
-    local p=$1 e=()
-    READ_LINE=''
-    (( HAVE_TTY )) || return 1
-    if [[ ${TERM:-dumb} != dumb ]]; then
-        e=(-e)
-        # readline 需要把颜色代码夹在 \001 \002 之间，否则会算错提示的宽度
-        p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
-    fi
-    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
-}
-
-# ask_yn <提示> <默认 y|n>；没有终端、或脚本设置了 ASSUME_YES=1（如 --yes）时直接取默认值
-ask_yn() {
-    local prompt=$1 def=$2 hint='y/N' reply=''
-    [[ $def == y ]] && hint='Y/n'
-    if (( ${ASSUME_YES:-0} )); then
-        [[ $def == y ]]
-        return
-    fi
-    while (( HAVE_TTY )); do
-        # 空行采用默认值。Ctrl-D 或终端断开时取消，不能当作同意。
-        read_tty " $YELLOW?$NC $prompt $DIM[$hint]$NC " || return 1
-        reply=$READ_LINE
-        [[ -z $reply || $reply =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?|是|否)$ ]] && break
-        printf '   %s请输入 y 或 n，直接回车 = %s。%s\n' "$RED" "$def" "$NC" >&2
-    done
-    reply=${reply:-$def}
-    [[ $reply =~ ^([Yy]|是) ]]
-}
-
-# ask_value <提示> <默认值> <校验正则>；结果输出到 stdout。默认值为空时不显示 []
-ask_value() {
-    local prompt=$1 def=$2 re=$3 reply='' shown=''
-    [[ -n $def ]] && shown=" $DIM[$def]$NC"
-    while true; do
-        read_tty " $YELLOW?$NC $prompt$shown: " || READ_LINE=''
-        reply=${READ_LINE:-$def}
-        if [[ $reply =~ $re ]]; then
-            printf '%s' "$reply"
-            return
-        fi
-        printf '   %s输入无效，请重新输入。%s\n' "$RED" "$NC" >&2
-    done
-}
-
-# ask_secret <提示> <校验正则> <不符合时的说明>：不回显，输入两次，结果放进 SECRET；
-# 直接回车得到空（由调用方决定空值的含义）
-ask_secret() {
-    local p1 p2
-    while true; do
-        read -r -s -p " $YELLOW?$NC $1: " p1 </dev/tty || p1=''
-        printf '\n' >&2
-        [[ -z $p1 ]] && { SECRET=''; return; }
-        if [[ ! $p1 =~ $2 ]]; then
-            printf '   %s%s%s\n' "$RED" "$3" "$NC" >&2
-            continue
-        fi
-        read -r -s -p " $YELLOW?$NC 再输入一次: " p2 </dev/tty || p2=''
-        printf '\n' >&2
-        [[ $p1 == "$p2" ]] && { SECRET=$p1; return; }
-        printf '   %s两次输入不一致，请重新输入。%s\n' "$RED" "$NC" >&2
-    done
-}
-
-pause() { printf '\n'; read -r -p " ${DIM}按回车返回...${NC}" _ </dev/tty || true; }
-
-clear_screen() { [[ -t 1 ]] && printf '\033[H\033[2J'; return 0; }
+clear_screen() { (( ${TUI:-0} )) && printf '\033[H\033[2J'; return 0; }
 
 # ---- 排版：中文按 2 列计算宽度，结果放进全局变量，避免反复开子进程 ----
 # text_width <文本>：显示宽度放进 WIDTH。文本里不能带颜色代码
@@ -162,7 +80,7 @@ text_width() {
               (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60) ||
               (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) ||
               (cp >= 0x20000 && cp <= 0x3fffd) )); then
-            (( WIDTH++ ))
+            WIDTH=$(( WIDTH + 1 ))
         fi
     done
 }
@@ -209,26 +127,37 @@ badge() {
     BADGE="$c$g $FIT$NC"
 }
 
-# 终端大小放进 TERM_ROWS / TERM_COLS；内容宽度 UI_W 最多 78 列
+# 窄窗口也按实际列数裁剪，末列留空，避免 SSH 终端自动换行。
 term_size() {
     local r='' c=''
-    read -r r c < <(stty size </dev/tty 2>/dev/null)
-    [[ $r =~ ^[0-9]+$ ]] && (( r >= 10 )) || r=24
-    [[ $c =~ ^[0-9]+$ ]] && (( c >= 40 )) || c=80
+    if (( ${HAVE_TTY:-0} )); then
+        read -r r c < <(stty size 2>/dev/null </dev/tty) || :
+    fi
+    [[ $r =~ ^[1-9][0-9]{0,3}$ ]] || r=${LINES:-24}
+    [[ $c =~ ^[1-9][0-9]{0,3}$ ]] || c=${COLUMNS:-80}
+    [[ $r =~ ^[1-9][0-9]{0,3}$ ]] || r=24
+    [[ $c =~ ^[1-9][0-9]{0,3}$ ]] || c=80
     TERM_ROWS=$r; TERM_COLS=$c
-    UI_W=$(( c - 1 )); (( UI_W > 78 )) && UI_W=78
-    TITLE_W=$(( UI_W - 38 )); (( TITLE_W > 24 )) && TITLE_W=24; (( TITLE_W < 14 )) && TITLE_W=14
+    UI_W=$(( c - 1 )); (( UI_W > 96 )) && UI_W=96
+    TITLE_W=$(( UI_W * 2 / 5 )); (( TITLE_W > 28 )) && TITLE_W=28
     return 0
 }
 
-# 页面顶部一行：◆ Linux-tools › 位置，放进 TITLE
+# 传入已经上色的说明行时，优先保留原样。只有溢出时才去掉颜色后截断。
+fit_line() {
+    local text=$1 plain=$1 re=$'\033''\[[0-9;]*m' max=${2:-$UI_W}
+    while [[ $plain =~ $re ]]; do plain=${plain/"${BASH_REMATCH[0]}"/}; done
+    fit "$plain" "$max"
+    if [[ $plain == "$FIT" ]]; then FIT=$text; fi
+    return 0
+}
+
 title_line() {
+    local label=${1:-${MENU_SOURCE:-系统工具}}
+    fit_line "$label" $(( ${UI_W:-78} - 18 ))
     TITLE=" $CYAN$G_LOGO$NC ${BOLD}Linux-tools$NC"
-    if [[ -n $1 ]]; then
-        TITLE+=" $DIM$G_ARROW$NC $BOLD$1$NC"
-    else
-        TITLE+=" ${DIM}工具箱 $G_DOT Debian 12 / 13$NC"
-    fi
+    [[ -z $FIT ]] || TITLE+=" $DIM$G_ARROW$NC $BOLD$FIT$NC"
+    return 0
 }
 
 # page <位置>：清屏，画出页面标题，用在每个功能开始时
@@ -256,132 +185,193 @@ kv() {
     KV=" $DIM$1$NC$PAD  $2"
 }
 # <<< lib/ui.sh <<<
+# >>> lib/input.sh >>>
+# 提问使用控制终端，保留标准输入给脚本和管道。空行和 EOF 是两种操作。
+HAVE_TTY=0
+{ : </dev/tty; } 2>/dev/null && HAVE_TTY=1
+TUI=0
+if (( HAVE_TTY )) && [[ -t 1 && ${TERM:-dumb} != dumb && ${LT_PLAIN:-0} != 1 ]]; then
+    TUI=1
+fi
+BACK_LABEL='退出'
+[[ ${LT_FROM_MENU:-0} == 1 ]] && BACK_LABEL='返回主菜单'
+
+read_tty() {
+    local p=$1 e=()
+    READ_LINE=''
+    (( HAVE_TTY )) || return 1
+    if [[ ${2:-} == hidden ]]; then
+        local rc=0
+        IFS= read -rs -p "$p" READ_LINE </dev/tty || rc=$?
+        printf '\n' >&2
+        return "$rc"
+    fi
+    if [[ ${TERM:-dumb} != dumb && ${LT_PLAIN:-0} != 1 ]]; then
+        e=(-e)
+        # 让 readline 正确计算带颜色的提示宽度。
+        [[ $p != *$'\033'* ]] || p=$(printf '%s' "$p" | sed $'s/\033\\[[0-9;]*m/\001&\002/g')
+    fi
+    read -r "${e[@]}" -p "$p" READ_LINE </dev/tty
+}
+
+# 明确指定自动模式时才使用默认答案。交互读取中断不等同于按回车。
+ask_yn() {
+    local prompt=$1 def=$2 hint='y/N' reply
+    [[ $def == y ]] && hint='Y/n'
+    if (( ${ASSUME_YES:-0} )); then
+        [[ $def == y ]]
+        return
+    fi
+    while true; do
+        read_tty " $YELLOW?$NC $prompt ${DIM}[$hint]$NC " || return 1
+        reply=${READ_LINE:-$def}
+        case ${reply,,} in
+            y|yes|是) return 0 ;;
+            n|no|否) return 1 ;;
+        esac
+        printf '   %s请输入 y 或 n，回车选择 %s。%s\n' "$YELLOW" "$def" "$NC" >&2
+    done
+}
+
+# ask_value <提示> <默认值> <正则> [格式说明]：成功只输出值，中断返回 2。
+ask_value() {
+    local prompt=$1 def=$2 re=$3 reply shown='' mode=${5:-}
+    [[ -z $def || $mode == hidden ]] || shown=" ${DIM}[$def]$NC"
+    while true; do
+        read_tty " $YELLOW?$NC $prompt$shown: " "$mode" || return 2
+        reply=${READ_LINE:-$def}
+        if [[ $reply =~ $re ]]; then
+            printf '%s' "$reply"
+            return 0
+        fi
+        printf '   %s%s%s\n' "$YELLOW" "${4:-输入无效，请检查格式后重试。}" "$NC" >&2
+    done
+}
+
+pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
+# <<< lib/input.sh <<<
 
 # >>> lib/menu.sh >>>
-# 方向键菜单（由 build.sh 从 lib/menu.sh 同步到各脚本，要修改请改 lib/menu.sh 再运行 bash build.sh）。
-#   menu_reset，然后用 menu_group / menu_item 添加条目，MENU_HEADER 放标题下的说明行，
-#   再调用 menu_run <位置> <返回键> [默认选中的编号]，选中的编号放进 MENU_CHOICE。
-#   MENU_HINT 可以换掉底部的按键提示
-#   位置为空表示主菜单：Esc 不退出，按 q 才退出
-menu_reset() { M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; term_size; }
-# menu_group <组名> [说明]：组之间自动空一行
+# menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
+# 列表位置与实际编号分开，分组、分隔行不会改变快捷键。
+menu_reset() {
+    M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=()
+    MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; MENU_TOP=0
+    MENU_SOURCE=''; MENU_SUMMARY=''; MENU_REFRESH=0
+    term_size
+}
 menu_group() {
-    (( ${#M_KIND[@]} )) && menu_blank
     M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
 }
 menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
-# menu_item <编号> <标题> [状态] [说明]：说明是一句完整的介绍，高亮到这一项时显示在菜单底部
 menu_item() {
     M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
-    [[ -n ${4:-} ]] && MENU_HAS_HELP=1
-    return 0
+    [[ -z ${4:-} ]] || MENU_HAS_HELP=1
 }
 
-# menu_line <索引> <是否选中>：一行菜单放进 LINE
+# 紧凑布局中把位置留给功能名称。状态图标和选中箭头在关闭颜色后依然有效。
 menu_line() {
-    local i=$1 sel=$2 num title w
+    local i=$1 sel=$2 num title w=$TITLE_W detail gap=2 marker=' ' style=''
     case ${M_KIND[i]} in
         B) LINE=''; return ;;
         H)
-            text_width "${M_TITLE[i]}"; w=$(( WIDTH + 1 ))
-            LINE=" $BOLD${M_TITLE[i]}$NC"
-            if [[ -n ${M_STATUS[i]} ]]; then
-                fit "${M_STATUS[i]}" $(( UI_W - w - 6 ))
-                LINE+=" $DIM$FIT$NC"; (( w += WIDTH + 1 ))
+            fit "${M_TITLE[i]}" $(( UI_W - 3 )); w=$(( WIDTH + 2 ))
+            LINE=" $CYAN$BOLD$FIT$NC "
+            if [[ -n ${M_STATUS[i]} ]] && (( UI_W - w > 14 )); then
+                fit "${M_STATUS[i]}" $(( UI_W - w - 3 ))
+                LINE+="$DIM$FIT$NC "; w=$(( w + WIDTH + 1 ))
             fi
-            hr $(( UI_W - w - 1 ))
-            LINE+=" $HR"
+            hr $(( UI_W - w )); LINE+=$HR
             return ;;
     esac
-    fit "${M_TITLE[i]}" "$TITLE_W"; title=$FIT
-    pad $(( TITLE_W - WIDTH ))
+    (( UI_W < 48 )) && gap=1
+    if [[ -z ${M_STATUS[i]} ]] || (( UI_W < 30 )); then w=$(( UI_W - 6 - gap )); fi
+    fit "${M_TITLE[i]}" "$w"; title=$FIT
+    pad $(( w - WIDTH )); title+=$PAD
     printf -v num '%2s' "${M_KEY[i]}"
-    badge "${M_STATUS[i]}" $(( UI_W - TITLE_W - 11 ))
-    if (( sel )); then
-        LINE=" $CYAN$G_SEL$NC $REV$BOLD $num  $title$PAD $NC  $BADGE"
-    else
-        LINE="    $CYAN$num$NC  $title$PAD   $BADGE"
-    fi
+    badge "${M_STATUS[i]}" $(( UI_W - w - 6 - gap ))
+    detail=$BADGE
+    if (( sel )); then marker=$G_SEL; style=$REV$BOLD; fi
+    pad "$gap"
+    LINE=" $CYAN$marker $style$num$NC $style$title$NC$PAD$detail"
 }
 
-# menu_find <编号>：找到对应条目的索引放进 FOUND，找不到返回 1
 menu_find() {
     local i key=${1,,}
-    # 仅规范化菜单编号。用字符串处理前导零，避免八进制解析或整数回绕。
+    # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
     for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
-        [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$key" ]] && { FOUND=$i; return 0; }
+        if [[ ${M_KIND[i]} == I && ${M_KEY[i]} == "$key" ]]; then FOUND=$i; return 0; fi
     done
     return 1
 }
 
-# menu_draw <位置> <选中索引> <已输入的编号> <提示消息>：原地重画整屏（不清屏，避免闪烁）
+# 将所有动态行限制在一行内，避免窄窗口换行把操作栏挤出屏幕。
 menu_draw() {
-    local crumb=$1 sel=$2 buf=$3 msg=$4 out i n=${#M_KIND[@]} hdr=${#MENU_HEADER[@]} h fixed end hint rule room
+    local crumb=$1 sel=$2 buf=$3 msg=$4 n=${#M_KIND[@]} out='' i end h caption='' hint lead
+    local -a headers=("${MENU_HEADER[@]}")
     term_size
-    # 至少留 6 行给菜单；屏幕不够时说明行只显示前面几行
-    room=$(( TERM_ROWS - 4 - 6 - 1 ))
-    (( hdr > room )) && hdr=$room
+    local room=$(( TERM_ROWS - 2 - MENU_HAS_HELP ))
+    if [[ -z $crumb && -n $MENU_SUMMARY ]] && (( room < n + ${#headers[@]} )); then
+        headers=("$MENU_SUMMARY")
+    fi
+    local hdr=${#headers[@]}
+    (( hdr > room - 3 )) && hdr=$(( room - 3 ))
     (( hdr < 0 )) && hdr=0
-    fixed=4
-    (( MENU_HAS_HELP )) && fixed=5
-    (( hdr )) && fixed=$(( fixed + hdr + 1 ))
-    h=$(( TERM_ROWS - fixed ))
-    (( h > n )) && h=$n
-
-    # 滚动：选中项必须可见；它上面紧挨着的组标题尽量一起显示
+    h=$(( room - hdr )); (( h > n )) && h=$n; (( h < 1 )) && h=1
+    # 选中首项时尽量保留它上面的组名。滚回较大的窗口时消除底部空白。
     (( sel < MENU_TOP )) && MENU_TOP=$sel
-    while (( MENU_TOP > 0 && sel - MENU_TOP + 1 < h )) && [[ ${M_KIND[MENU_TOP - 1]} != I ]]; do
-        (( MENU_TOP-- ))
-    done
+    if (( MENU_TOP > 0 && sel - MENU_TOP + 1 < h )) && [[ ${M_KIND[MENU_TOP-1]} == H ]]; then
+        MENU_TOP=$(( MENU_TOP - 1 ))
+    fi
     (( sel >= MENU_TOP + h )) && MENU_TOP=$(( sel - h + 1 ))
     (( MENU_TOP > n - h )) && MENU_TOP=$(( n - h ))
     (( MENU_TOP < 0 )) && MENU_TOP=0
     end=$(( MENU_TOP + h ))
-
+    if (( h < n )); then
+        (( MENU_TOP > 0 )) && caption+="$G_UP "
+        caption+="$(( MENU_TOP + 1 ))-$end/$n"
+        (( end < n )) && caption+=" $G_DOWN"
+    elif [[ -z $crumb && $UI_W -gt 50 ]]; then
+        caption='Tab 切换分组'
+    fi
     title_line "$crumb"
-    hr "$UI_W"; rule=$HR
-    out=$'\033[H'"$TITLE$EL"$'\n'"$rule$EL"$'\n'
-    if (( hdr )); then
-        for (( i = 0; i < hdr; i++ )); do out+="${MENU_HEADER[i]}$EL"$'\n'; done
-        out+="$rule$EL"$'\n'
-    fi
-    for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel ))
-        out+="$LINE$EL"$'\n'
+    text_width "$caption"; local cw=$WIDTH
+    fit_line "$TITLE" $(( UI_W - cw - 1 ))
+    lead=$FIT; pad $(( UI_W - WIDTH - cw - 1 ))
+    out=$'\033[H'"$lead$PAD$DIM$caption$NC$EL"$'\n'
+    for (( i = 0; i < hdr; i++ )); do
+        fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
-
-    # 底部横线上标出上下是否还有内容
-    if (( MENU_TOP > 0 || end < n )); then
-        hint=" "
-        (( MENU_TOP > 0 )) && hint+="$G_UP 上面还有 "
-        (( end < n )) && hint+="$G_DOWN 下面还有 "
-        text_width "$hint"
-        hr $(( UI_W - WIDTH ))
-        out+="$HR$DIM$hint$NC$EL"$'\n'
-    else
-        out+="$rule$EL"$'\n'
-    fi
-    # 高亮项的说明，放在底部横线下面
+    for (( i = MENU_TOP; i < end; i++ )); do
+        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
+    done
     if (( MENU_HAS_HELP )); then
-        fit "${M_HELP[sel]:-}" $(( UI_W - 3 ))
-        out+=" $CYAN${FIT:+$G_ARROW}$NC $FIT$EL"$'\n'
+        local note=${M_HELP[sel]:-${M_TITLE[sel]}}
+        if (( UI_W < 48 )) && [[ ${M_STATUS[sel]} == warn\|* || ${M_STATUS[sel]} == danger\|* ]]; then
+            note="$G_WARN ${M_STATUS[sel]#*|}  $note"
+        fi
+        fit_line "$note" $(( UI_W - 3 ))
+        out+=" $CYAN$G_ARROW$NC $FIT$EL"$'\n'
     fi
     if [[ -n $msg ]]; then
-        out+=" $RED$G_ERR $msg$NC"
+        hint="$RED$G_ERR $msg$NC"
     elif [[ -n $buf ]]; then
-        out+=" 编号 $BOLD$CYAN$buf$NC${DIM}_   Enter 确认 $G_DOT 退格删除$NC"
-    elif [[ -n ${MENU_HINT:-} ]]; then
-        out+=" $DIM$MENU_HINT$NC"
+        hint="编号 $BOLD$CYAN$buf$NC  Enter 确认  Esc 清除"
+    elif [[ -n $MENU_HINT ]]; then
+        hint=$MENU_HINT
+        if [[ $crumb == 系统清理 && $UI_W -lt 60 ]]; then hint="${MENU_HINT%% 项*} 项  空格选  回车确认  q 退出"; fi
     elif [[ -z $crumb ]]; then
-        out+=" $DIM$G_UPDN 选择 $G_DOT Enter 执行 $G_DOT 输入编号直达 $G_DOT q 退出$NC"
+        hint="$G_UPDN 选择   编号直达   Enter 打开   r 刷新   q 退出"
+        (( UI_W < 55 )) && hint='回车打开  q 退出  r 刷新  Tab 换组'
     else
-        out+=" $DIM$G_UPDN 选择 $G_DOT Enter 确认 $G_DOT Esc 返回$NC"
+        hint="$G_UPDN 选择   Enter 确认   Esc 返回"
+        (( UI_W < 40 )) && hint='回车确认  Esc 返回'
     fi
-    printf '%s%s\033[J' "$out" "$EL"
+    fit_line "$hint" $(( UI_W - 1 ))
+    printf '%s %s%s%s%s\033[J' "$out" "$DIM" "$FIT" "$NC" "$EL"
 }
 
-# read_key：读一个按键放进 KEY：up down home end pgup pgdn enter esc bs space q 字母 数字 或 none
 read_key() {
     local k='' c='' seq=''
     IFS= read -rsn1 k </dev/tty || return 1
@@ -395,24 +385,19 @@ read_key() {
                 done
             fi
             case $seq in
-                A) KEY=up ;;  B) KEY=down ;;  D) KEY=esc ;;
-                H|1~|7~) KEY=home ;;  F|4~|8~) KEY=end ;;
-                5~) KEY=pgup ;;  6~) KEY=pgdn ;;
-                *) KEY=none ;;
+                A) KEY=up ;; B) KEY=down ;; D) KEY=esc ;; Z) KEY=backtab ;;
+                H|1~|7~) KEY=home ;; F|4~|8~) KEY=end ;;
+                5~) KEY=pgup ;; 6~) KEY=pgdn ;; *) KEY=none ;;
             esac ;;
         '') KEY=enter ;;
+        $'\t') KEY=tab ;;
         ' ') KEY=space ;;
         $'\x7f'|$'\b') KEY=bs ;;
-        k|K) KEY=up ;;
-        j|J) KEY=down ;;
-        q|Q) KEY=q ;;
-        [0-9]) KEY=$k ;;
-        [a-zA-Z]) KEY=${k,} ;;
-        *) KEY=none ;;
+        k|K) KEY=up ;; j|J) KEY=down ;; q|Q) KEY=q ;;
+        [a-zA-Z0-9]) KEY=${k,} ;; *) KEY=none ;;
     esac
 }
 
-# menu_move <起点> <步数>：从起点往上（负数）或往下跳过非条目行，结果放进 MOVED，到头时循环
 menu_move() {
     local i=$1 step=$2 n=${#M_KIND[@]} dir=1 k
     (( step < 0 )) && { dir=-1; step=$(( -step )); }
@@ -421,6 +406,20 @@ menu_move() {
         while [[ ${M_KIND[i]} != I ]]; do i=$(( (i + dir + n) % n )); done
     done
     MOVED=$i
+}
+
+# 正反向跳到相邻分组的第一个可选项，子菜单没有组标题时保持原位。
+menu_jump() {
+    local sel=$1 dir=$2 n=${#M_KIND[@]} i owner=-1 k
+    MOVED=$sel
+    for (( i=sel; i>=0; i-- )); do
+        if [[ ${M_KIND[i]} == H ]]; then owner=$i; break; fi
+    done
+    for (( k=1; k<=n; k++ )); do
+        i=$(( (owner + dir*k + 2*n) % n ))
+        if [[ ${M_KIND[i]} == H ]]; then menu_move "$i" 1; return; fi
+    done
+    return 0
 }
 
 menu_run() {
@@ -432,9 +431,9 @@ menu_run() {
         [[ -n $def && ${M_KEY[i]} == "$def" ]] && { sel=$i; break; }
     done
     (( sel >= 0 )) || return 0
-    (( TUI )) || { menu_plain "$crumb" "$back"; return; }
-
-    # 菜单打开时隐藏光标；Ctrl-C 退出前要把光标还原
+    if (( ! TUI || ${TERM_COLS:-80} < 24 || ${TERM_ROWS:-24} < 6 )); then
+        menu_plain "$crumb" "$back"; return
+    fi
     old_int=$(trap -p INT)
     trap 'printf "\033[?25h\n"; exit 130' INT
     MENU_TOP=0
@@ -446,28 +445,28 @@ menu_run() {
         read_key || break
         case $KEY in
             up)   menu_move "$sel" -1; sel=$MOVED; buf='' ;;
-            down) menu_move "$sel" 1;  sel=$MOVED; buf='' ;;
+            down) menu_move "$sel" 1; sel=$MOVED; buf='' ;;
             pgup) menu_move "$sel" -5; sel=$MOVED; buf='' ;;
-            pgdn) menu_move "$sel" 5;  sel=$MOVED; buf='' ;;
+            pgdn) menu_move "$sel" 5; sel=$MOVED; buf='' ;;
+            tab) menu_jump "$sel" 1; sel=$MOVED; buf='' ;;
+            backtab) menu_jump "$sel" -1; sel=$MOVED; buf='' ;;
             home) menu_move $(( n - 1 )) 1; sel=$MOVED; buf='' ;;
             end)  menu_move 0 -1; sel=$MOVED; buf='' ;;
+            r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
-                # 不把多位输入截成最后一位，避免 101 意外选中 1。
-                if [[ $buf == 0 || $buf == c ]]; then buf=''; fi
-                if (( ${#buf} < 3 )); then buf+=$KEY; fi
+                [[ $buf != 0 && $buf != c ]] || buf=''
+                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
                 menu_find "$buf" && sel=$FOUND ;;
-            c)
-                if menu_find c; then buf=c; sel=$FOUND; fi ;;
+            c) if menu_find c; then buf=c; sel=$FOUND; fi ;;
             bs)
                 buf=${buf%?}
                 [[ -n $buf ]] && menu_find "$buf" && sel=$FOUND ;;
             enter)
                 if [[ -n $buf ]]; then
-                    if ! menu_find "$buf"; then msg="没有编号 $buf"; buf=''; continue; fi
+                    if ! menu_find "$buf"; then msg='编号无效，请重新选择'; buf=''; continue; fi
                     sel=$FOUND
                 fi
-                MENU_CHOICE=${M_KEY[sel]}
-                break ;;
+                MENU_CHOICE=${M_KEY[sel]}; break ;;
             q) MENU_CHOICE=$back; break ;;
             esc)
                 if [[ -n $buf ]]; then buf=''
@@ -479,35 +478,37 @@ menu_run() {
     if [[ -n $old_int ]]; then eval "$old_int"; else trap - INT; fi
 }
 
-# 不支持方向键时：列出全部条目，输入编号
+# 普通模式保留终端滚动记录，输错编号时只重试提问。?编号 查看完整说明。
 menu_plain() {
-    local crumb=$1 back=$2 i reply rule
+    local crumb=$1 back=$2 i reply prompt='输入编号或 q 返回' small=0
+    term_size
+    [[ -n $crumb ]] || prompt='输入编号，?编号 查看说明，r 刷新，q 退出'
+    (( UI_W < 30 )) && small=1
+    title_line "$crumb"; hr "$UI_W"
+    printf '%s\n%s\n' "$TITLE" "$HR"
+    if (( ${#MENU_HEADER[@]} )); then printf '%s\n' "${MENU_HEADER[@]}"; fi
+    for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
+        if (( small )) && [[ ${M_KIND[i]} == I ]]; then
+            printf ' %2s  %s\n' "${M_KEY[i]}" "${M_TITLE[i]}"
+            [[ -z ${M_STATUS[i]} ]] || printf '     %s\n' "${M_STATUS[i]#*|}"
+        else
+            menu_line "$i" 0; printf '%s\n' "$LINE"
+        fi
+        if [[ -n $crumb && -n ${M_HELP[i]:-} ]]; then printf '      %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"; fi
+    done
     while true; do
-        clear_screen
-        term_size
-        title_line "$crumb"
-        hr "$UI_W"; rule=$HR
-        printf '%s\n%s\n' "$TITLE" "$rule"
-        if (( ${#MENU_HEADER[@]} )); then
-            printf '%s\n' "${MENU_HEADER[@]}"
-            printf '%s\n' "$rule"
-        fi
-        for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
-            menu_line "$i" 0
-            printf '%s\n' "$LINE"
-            [[ -n ${M_HELP[i]:-} ]] && printf '          %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"
-        done
-        printf '%s\n' "$rule"
-        read_tty " 请输入编号（q 返回）: " || { MENU_CHOICE=$back; return; }
+        read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
-        [[ -z $reply ]] && continue
+        [[ -n $reply ]] || continue
         [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
-        if menu_find "$reply"; then
-            MENU_CHOICE=${M_KEY[FOUND]}
-            return
+        if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
+        if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
+            printf ' %s  %s\n' "${M_TITLE[FOUND]}" "${M_HELP[FOUND]:-${M_STATUS[FOUND]#*|}}"
+        elif menu_find "$reply"; then
+            MENU_CHOICE=${M_KEY[FOUND]}; return
+        else
+            warn '编号无效，请按列表中的编号选择。'
         fi
-        warn "没有编号：$reply"
-        sleep 1
     done
 }
 # <<< lib/menu.sh <<<
@@ -530,7 +531,7 @@ EOF
 human_mb() { awk -v m="${1:-0}" 'BEGIN { if (m >= 1024) printf "%.1fG", m / 1024; else printf "%dM", m }'; }
 
 # mem_mb <字段>：读取 /proc/meminfo 里的某一项，单位 MB
-mem_mb() { awk -v k="$1:" '$1 == k { print int($2 / 1024); exit }' /proc/meminfo; }
+mem_mb() { awk -v k="$1:" '$1 == k && $2 ~ /^[0-9]+$/ && $3 == "kB" { printf "%.0f\n", int($2 / 1024); found=1; exit } END { if (!found) exit 1 }' /proc/meminfo; }
 
 # parse_size <输入>：2G / 512M / 1024 / 2GB -> MB；格式不对时返回 1
 parse_size() {
@@ -545,7 +546,7 @@ parse_size() {
 # （参考脚本一律取 2 倍，大内存机器上会白白占掉很多磁盘）
 recommend_mb() {
     local ram mb
-    ram=$(mem_mb MemTotal)
+    ram=$(mem_mb MemTotal) && [[ $ram =~ ^[1-9][0-9]{0,14}$ ]] || return 1
     if (( ram <= 2048 )); then
         mb=$(( ram * 2 ))
     elif (( ram <= 8192 )); then
@@ -556,6 +557,8 @@ recommend_mb() {
     echo $(( (mb + 255) / 256 * 256 ))
 }
 
+# >>> lib/swap.sh >>>
+# 两个独立脚本共用。调用者指定 SWAPFILE，仅 swap 管理器允许调整已有文件。
 detect_container() {
     CONTAINER=$(systemd-detect-virt --container 2>/dev/null) || CONTAINER=''
     if [[ -z $CONTAINER ]]; then
@@ -565,7 +568,15 @@ detect_container() {
     return 0
 }
 
-swapfile_active() { swapon --noheadings --show=NAME 2>/dev/null | grep -qxF "$SWAPFILE"; }
+# 0 已启用，1 未启用，2 无法确认。先取完整结果，避免丢失 swapon 的退出状态。
+swapfile_active() {
+    local names name
+    names=$(swapon --noheadings --raw --show=NAME 2>/dev/null) || return 2
+    while IFS= read -r name; do
+        [[ $name != "$SWAPFILE" ]] || return 0
+    done <<< "$names"
+    return 1
+}
 
 # ---- /etc/fstab --------------------------------------------------------------
 # 0 表示已有条目，1 表示没有，2 表示无法读取。
@@ -614,14 +625,96 @@ rewrite_fstab() {
     fi
 }
 
+swap_filesystem() {
+    local dir fstype avail_mb
+    dir=$(dirname -- "$SWAPFILE") || return 1
+    fstype=$(findmnt -no FSTYPE --target "$dir" 2>/dev/null) || return 1
+    case $fstype in
+        ''|*[[:space:]]*|zfs|tmpfs|overlay|nfs*|cifs|fuse*)
+            warn "$dir 所在的文件系统不支持 swap 文件或无法识别。"
+            return 1 ;;
+    esac
+    # 保留旧文件直至新文件启用成功，不能预支旧文件占用的空间。
+    avail_mb=$(df -Pm "$dir" | awk 'NR == 2 { print $4 }') || return 1
+    [[ $avail_mb =~ ^[0-9]{1,18}$ ]] || return 1
+    if (( $1 + 1024 > 10#$avail_mb )); then
+        warn "$dir 空间不足，创建新文件后需至少剩余 1G。"
+        return 1
+    fi
+    printf '%s\n' "$fstype"
+}
+
+dd_file() { dd if=/dev/zero of="$1" bs=1M count="$2" status=progress; }
+
+# 仅在同文件系统的私有临时目录准备新文件。
+make_file() {
+    local file=$1 mb=$2 fstype=$3
+    if [[ $fstype == btrfs ]]; then
+        if command -v btrfs >/dev/null 2>&1 &&
+           btrfs filesystem mkswapfile --size "${mb}m" "$file" >/dev/null 2>&1; then
+            return 0
+        fi
+        rm -f -- "$file" && touch "$file" && chattr +C "$file" || return 1
+    fi
+    fallocate -l "${mb}M" "$file" 2>/dev/null && return 0
+    step "fallocate 不可用，改用 dd 写入（较慢，请稍候）..."
+    dd_file "$file" "$mb"
+}
+
+# mv -n 跳过已有目标时也可能返回成功，必须检查源文件已移走。
+swap_publish() {
+    [[ ! -e $SWAPFILE && ! -L $SWAPFILE ]] &&
+        mv -nT -- "$1" "$SWAPFILE" && [[ ! -e $1 ]]
+}
+
+# 新文件已格式化，目标必须为空。失败时仅清理本次发布的文件。
+activate_swap() {
+    local file=$1 mb=$2 status identity attempt
+    identity=$(stat -c '%d:%i' -- "$file") || return 1
+    for attempt in 1 2; do
+        swap_publish "$file" || return 1
+        if swapon "$SWAPFILE"; then break; fi
+        status=0
+        swapfile_active || status=$?
+        if (( status != 1 )) || [[ -L $SWAPFILE || $(stat -c '%d:%i' -- "$SWAPFILE") != "$identity" ]]; then
+            warn "无法确认 $SWAPFILE 仍是本次创建的未启用文件，保留现场。"
+            return 1
+        fi
+        mv -T -- "$SWAPFILE" "$file" || return 1
+        (( attempt == 1 )) || return 1
+        warn "启用失败，改用 dd 重新写入后再试..."
+        dd_file "$file" "$mb" && chmod 600 "$file" && mkswap "$file" >/dev/null || return 1
+    done
+    if ! fstab_add_swapfile; then
+        # 3 表示已切换运行时状态。不能把活动文件当作未启用的临时文件清理。
+        warn "$SWAPFILE 已启用，但写入 /etc/fstab 失败，重启后可能失效。"
+        return 3
+    fi
+}
+
+# prepare_swap <目录> <MB> <文件系统>
+prepare_swap() {
+    local file=$1/new
+    make_file "$file" "$2" "$3" && [[ -f $file && ! -L $file ]] &&
+        chmod 600 "$file" && mkswap "$file" >/dev/null
+}
+
+cleanup_swap() {
+    rm -f -- "$1/new" && rmdir -- "$1" || warn "请检查保留的临时目录 $1。"
+}
+# <<< lib/swap.sh <<<
+
 # -----------------------------------------------------------------------------
 # 状态
 # -----------------------------------------------------------------------------
 # status_header：当前内存和 swap 情况放进 MENU_HEADER（菜单标题下方）
 status_header() {
     local total avail st sf name type size used
-    total=$(mem_mb MemTotal); avail=$(mem_mb MemAvailable)
-    st=$(mem_mb SwapTotal);   sf=$(mem_mb SwapFree)
+    if ! total=$(mem_mb MemTotal) || ! avail=$(mem_mb MemAvailable) ||
+       ! st=$(mem_mb SwapTotal) || ! sf=$(mem_mb SwapFree); then
+        MENU_HEADER+=(" $YELLOW$G_WARN 读取内存或 swap 状态失败。$NC")
+        return 0
+    fi
     KV_W=10
     kv 内存 "共 $(human_mb "$total") $DIM$G_DOT$NC 可用 $(human_mb "$avail")"; MENU_HEADER+=("$KV")
     if (( st > 0 )); then
@@ -643,126 +736,121 @@ status_header() {
 # -----------------------------------------------------------------------------
 # 添加 / 删除
 # -----------------------------------------------------------------------------
-dd_file() { dd if=/dev/zero of="$SWAPFILE" bs=1M count="$1" status=progress; }
-
-# make_file <MB> <文件系统类型>
-make_file() {
-    local mb=$1 fstype=$2
-    rm -f -- "$SWAPFILE"
-    if [[ $fstype == btrfs ]]; then
-        # btrfs 上的 swap 文件必须关闭写时复制；新版 btrfs-progs 有专门的命令
-        if command -v btrfs >/dev/null 2>&1 &&
-           btrfs filesystem mkswapfile --size "${mb}m" "$SWAPFILE" >/dev/null 2>&1; then
-            return 0
-        fi
-        touch "$SWAPFILE" && chattr +C "$SWAPFILE" || return 1
+# 探测失败与未启用必须分开处理。仅允许操作已启用或签名明确的普通文件。
+inspect_swapfile() {
+    local status=0 detected_type
+    if [[ -L $SWAPFILE || ( -e $SWAPFILE && ! -f $SWAPFILE ) ]]; then
+        warn "$SWAPFILE 不是普通文件。"
+        return 1
     fi
-    fallocate -l "${mb}M" "$SWAPFILE" 2>/dev/null && return 0
-    step "fallocate 不可用，改用 dd 写入（较慢，请稍候）..."
-    dd_file "$mb"
+    swapfile_active || status=$?
+    case $status in
+        0) [[ -f $SWAPFILE ]] || return 1; was_active=1 ;;
+        1)
+            if [[ -f $SWAPFILE ]]; then
+                detected_type=$(blkid -p -s TYPE -o value "$SWAPFILE" 2>/dev/null) &&
+                    [[ $detected_type == swap ]] || { warn "无法确认 $SWAPFILE 是 swap 文件。"; return 1; }
+            fi ;;
+        *) warn "查询 swap 状态失败。"; return 1 ;;
+    esac
 }
 
-# remove_swapfile：关闭并删除 /swapfile，同时去掉 fstab 里的那一行
-remove_swapfile() {
-    local was_active=0
-    if [[ -L $SWAPFILE || ( -e $SWAPFILE && ! -f $SWAPFILE ) ]]; then
-        warn "$SWAPFILE 不是普通文件，拒绝删除。"
-        return 1
+stop_swapfile() {
+    local used avail
+    used=$(swapon --noheadings --raw --bytes --show=NAME,USED 2>/dev/null |
+        awk -v f="$SWAPFILE" 'index($0, f " ") == 1 { print substr($0, length(f) + 2) }') &&
+        [[ $used =~ ^[0-9]{1,18}$ ]] || { warn "查询 $SWAPFILE 用量失败。"; return 1; }
+    avail=$(mem_mb MemAvailable) && [[ $avail =~ ^[0-9]{1,15}$ ]] || { warn "查询可用内存失败。"; return 1; }
+    used=$(( (10#$used + 1048575) / 1048576 ))
+    if (( used > 10#$avail )); then
+        warn "$SWAPFILE 里有约 $(human_mb "$used") 数据，可用内存只有 $(human_mb "$avail")，关闭可能导致进程被系统杀掉。"
+        ask_yn "仍要关闭吗？" n || return 1
     fi
-    local entry_status=0
+    step "正在关闭 $SWAPFILE（里面的数据会移回内存，可能需要一点时间）..."
+    swapoff "$SWAPFILE" || { warn "swapoff 失败。"; return 1; }
+}
+
+resume_swapfile() {
+    swapon "$SWAPFILE" || warn "重新启用 $SWAPFILE 失败，请手动检查。"
+}
+
+remove_swapfile() {
+    local was_active=0 entry_status=0
+    inspect_swapfile || return 1
     fstab_has_swapfile || entry_status=$?
-    (( entry_status < 2 )) || return 1
+    (( entry_status < 2 )) || { warn "无法读取 /etc/fstab。"; return 1; }
     if [[ ! -e $SWAPFILE && $entry_status == 1 ]]; then
-        info " 没有 $SWAPFILE，无需删除。"
-        if [[ -n $(swapon --noheadings --show 2>/dev/null) ]]; then
-            info " 系统里的其他 swap（分区、zram 等）不是本脚本创建的，没有改动。"
-        fi
+        info " 没有 $SWAPFILE，无需删除。其他 swap 未改动。"
         return 0
     fi
-
-    if swapfile_active; then
-        local used avail
-        used=$(swapon --noheadings --bytes --show=NAME,USED 2>/dev/null |
-               awk -v f="$SWAPFILE" '$1 == f { print int($2 / 1048576) }')
-        avail=$(mem_mb MemAvailable)
-        if (( ${used:-0} > avail )); then
-            warn "$SWAPFILE 里有 $(human_mb "$used") 数据，但可用内存只有 $(human_mb "$avail")，现在关闭可能导致进程被系统杀掉。"
-            ask_yn "仍要关闭吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
-        fi
-        step "正在关闭 $SWAPFILE（里面的数据会移回内存，可能需要一点时间）..."
-        swapoff "$SWAPFILE" || { warn "swapoff 失败，没有做任何修改。"; return 1; }
-        was_active=1
-    elif [[ -f $SWAPFILE && $(blkid -p -s TYPE -o value "$SWAPFILE" 2>/dev/null) != swap ]]; then
-        warn "无法确认 $SWAPFILE 是 swap 文件，拒绝删除。"
-        return 1
-    fi
-
+    if (( was_active )); then stop_swapfile || return 1; fi
     if ! fstab_remove_swapfile; then
         warn "更新 /etc/fstab 失败，保留 $SWAPFILE。"
-        if (( was_active )); then
-            swapon "$SWAPFILE" || warn "重新启用 $SWAPFILE 失败，请手动检查。"
-        fi
+        if (( was_active )); then resume_swapfile; fi
         return 1
     fi
-    rm -f -- "$SWAPFILE" || return 1
+    if ! rm -f -- "$SWAPFILE"; then
+        if (( was_active )); then resume_swapfile; fi
+        if (( entry_status == 0 )); then fstab_add_swapfile || warn "恢复挂载表失败。"; fi
+        return 1
+    fi
     ok "已删除 $SWAPFILE"
 }
 
-# add_swap <MB>：创建并启用 /swapfile；已存在时先删除再按新大小创建
-add_swap() {
-    local mb=$1 dir fstype avail_mb old_mb=0
-    if [[ -n $CONTAINER ]]; then
-        warn "当前在容器（$CONTAINER）里，容器没有权限启用 swap，需要在宿主机或 VPS 服务商的控制面板里调整。"
+replace_swapfile() {
+    local dir=$1 mb=$2 was_active=0 rc=0 identity
+    identity=$(stat -c '%d:%i' -- "$dir/new") || return 1
+    inspect_swapfile || return 1
+    if (( was_active )); then stop_swapfile || return 1; fi
+    if [[ -f $SWAPFILE ]] && ! mv -T -- "$SWAPFILE" "$dir/old"; then
+        if (( was_active )); then resume_swapfile; fi
         return 1
     fi
-    if (( mb < 64 )); then
-        warn "swap 至少要 64M。"
-        return 1
+    activate_swap "$dir/new" "$mb" || rc=$?
+    if (( rc == 0 )); then
+        rm -f -- "$dir/old" || return 1
+        return 0
     fi
-
-    dir=$(dirname "$SWAPFILE")
-    fstype=$(findmnt -no FSTYPE --target "$dir" 2>/dev/null)
-    case $fstype in
-        zfs|tmpfs|overlay|nfs*|cifs|fuse*)
-            warn "$dir 所在的文件系统是 $fstype，不支持 swap 文件。"
-            return 1 ;;
-    esac
-
-    # 空间检查：替换时旧文件的空间也算可用；创建后至少给系统留 1G
-    [[ -f $SWAPFILE ]] && old_mb=$(( $(stat -c %s "$SWAPFILE") / 1048576 ))
-    avail_mb=$(df -Pm "$dir" | awk 'NR == 2 { print $4 + 0 }')
-    if (( mb + 1024 > avail_mb + old_mb )); then
-        warn "磁盘空间不够：$dir 可用 $(human_mb $(( avail_mb + old_mb )))，创建 $(human_mb "$mb") 后剩余不足 1G。"
-        return 1
-    fi
-
-    local entry_status=0
-    fstab_has_swapfile || entry_status=$?
-    (( entry_status < 2 )) || return 1
-    if [[ -e $SWAPFILE || -L $SWAPFILE || $entry_status == 0 ]]; then
-        step "先删除现有的 $SWAPFILE ..."
-        remove_swapfile || return 1
-    fi
-
-    step "正在创建 $(human_mb "$mb") 的 $SWAPFILE ..."
-    if ! make_file "$mb" "$fstype"; then
-        rm -f -- "$SWAPFILE"
-        warn "创建 $SWAPFILE 失败。"
-        return 1
-    fi
-    chmod 600 "$SWAPFILE"
-
-    if ! { mkswap "$SWAPFILE" >/dev/null && swapon "$SWAPFILE"; } 2>/dev/null; then
-        # 部分文件系统不接受 fallocate 预分配的文件（swapon 报 "has holes"）
-        warn "启用失败，改用 dd 重新写入后再试..."
-        if ! { dd_file "$mb" && chmod 600 "$SWAPFILE" && mkswap "$SWAPFILE" >/dev/null && swapon "$SWAPFILE"; }; then
-            rm -f -- "$SWAPFILE"
-            warn "无法启用 $SWAPFILE。"
+    if (( rc == 3 )); then
+        # 首次添加时保留运行中的 Swap。调整大小时先核对身份和内存，再切回旧文件。
+        [[ -f $dir/old ]] || { warn "新文件仍在使用，请修复挂载表。"; return 1; }
+        if [[ -L $SWAPFILE || $(stat -c '%d:%i' -- "$SWAPFILE") != "$identity" ]] ||
+           ! stop_swapfile; then
+            warn "不能安全切回旧文件，已保留 $dir/old，请核对当前 Swap。"
+            return 1
+        fi
+        if [[ -L $SWAPFILE || $(stat -c '%d:%i' -- "$SWAPFILE") != "$identity" ]] ||
+           ! mv -T -- "$SWAPFILE" "$dir/new"; then
+            warn "无法移开新文件，已保留 $dir/old，请手动核对并启用 Swap。"
             return 1
         fi
     fi
+    if [[ -f $dir/old ]]; then
+        if swap_publish "$dir/old"; then
+            if (( was_active )); then resume_swapfile; fi
+        else
+            warn "保留原文件 $dir/old，请检查当前 swap 状态。"
+        fi
+    fi
+    return 1
+}
 
-    fstab_add_swapfile || { warn "$SWAPFILE 已启用，但写入 /etc/fstab 失败。"; return 1; }
+add_swap() {
+    local mb=$1 dir fstype entry_status=0 was_active=0
+    [[ -z $CONTAINER ]] || { warn "当前在容器（$CONTAINER）里，请在宿主机上调整 swap。"; return 1; }
+    (( mb >= 64 )) || { warn "swap 至少要 64M。"; return 1; }
+    inspect_swapfile || return 1
+    fstab_has_swapfile || entry_status=$?
+    (( entry_status < 2 )) || { warn "无法读取 /etc/fstab。"; return 1; }
+    fstype=$(swap_filesystem "$mb") || { warn "检查文件系统或剩余空间失败。"; return 1; }
+    dir=$(mktemp -d "$SWAPFILE.tmp.XXXXXXXX") || return 1
+    step "正在创建 $(human_mb "$mb") 的 $SWAPFILE ..."
+    if ! prepare_swap "$dir" "$mb" "$fstype" || ! replace_swapfile "$dir" "$mb"; then
+        cleanup_swap "$dir"
+        warn "创建或调整 $SWAPFILE 失败。"
+        return 1
+    fi
+    cleanup_swap "$dir"
     ok "已启用 $(human_mb "$mb") 的 $SWAPFILE，并写入 /etc/fstab，重启后自动生效。"
     swapon --show | sed "s/^/   /"
 }
@@ -777,13 +865,32 @@ set_swappiness() {
         return 1
     fi
     v=$(( 10#$v ))
-    sysctl -q -w vm.swappiness="$v" || { warn "设置失败（容器里通常无权修改）。"; return 1; }
-    printf '# 由 Linux-tools swap.sh 生成\nvm.swappiness = %s\n' "$v" > "$SYSCTL_FILE"
+    local tmp
+    if [[ -L $SYSCTL_FILE || ( -e $SYSCTL_FILE && ! -f $SYSCTL_FILE ) ]]; then
+        warn "拒绝写入非普通文件 $SYSCTL_FILE。"
+        return 1
+    fi
+    tmp=$(mktemp "$SYSCTL_FILE.tmp.XXXXXXXX") || { warn "无法创建 $SYSCTL_FILE 临时文件。"; return 1; }
+    if ! printf '# 由 Linux-tools swap.sh 生成\nvm.swappiness = %s\n' "$v" > "$tmp" || ! chmod 644 "$tmp"; then
+        rm -f -- "$tmp"
+        warn "写入 $SYSCTL_FILE 临时文件失败。"
+        return 1
+    fi
+    if ! sysctl -q -w vm.swappiness="$v"; then
+        rm -f -- "$tmp"
+        warn "设置失败（容器里通常无权修改）。"
+        return 1
+    fi
+    if ! mv -fT -- "$tmp" "$SYSCTL_FILE"; then
+        rm -f -- "$tmp"
+        warn "swappiness 已临时设为 $v，但保存到 $SYSCTL_FILE 失败，重启后可能失效。"
+        return 1
+    fi
     ok "swappiness 已设为 $v，并保存到 $SYSCTL_FILE"
 
     others=$(grep -lsE '^[[:space:]]*vm\.swappiness[[:space:]]*=' \
         /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf 2>/dev/null |
-        grep -vxF "$SYSCTL_FILE")
+        grep -vxF "$SYSCTL_FILE" || true)
     if [[ -n $others ]]; then
         warn "以下文件也设置了 vm.swappiness。开机时按文件名排序，排在最后的生效，$SYSCTL_FILE 一般排在最后："
         printf '      %s\n' $others >&2
@@ -795,17 +902,17 @@ set_swappiness() {
 # -----------------------------------------------------------------------------
 interactive_add() {
     local rec input mb
-    rec=$(recommend_mb)
+    rec=$(recommend_mb) || { warn "查询总内存失败。"; return 1; }
     page "Swap 管理 $G_ARROW 添加 / 调整"
     kv 建议大小 "$BOLD$(human_mb "$rec")$NC ${DIM}（内存 ≤2G 取 2 倍，≤8G 取 1 倍，更大取 4G）$NC"; info "$KV"
     printf '\n'
     while true; do
-        input=$(ask_value "swap 大小（如 1G、512M，纯数字按 MB）" "${rec}M" '.*')
+        input=$(ask_value "swap 大小（如 1G、512M，纯数字按 MB）" "${rec}M" '.*') || return 2
         mb=$(parse_size "$input") && break
         warn "大小格式不对：$input"
     done
     if [[ -e $SWAPFILE ]]; then
-        ask_yn "已有 $SWAPFILE，将改为 $(human_mb "$mb")（先关闭旧的再重新创建），继续吗？" y || return 0
+        ask_yn "已有 $SWAPFILE，将改为 $(human_mb "$mb")（先准备新文件再切换），继续吗？" y || return 0
     else
         ask_yn "创建 $(human_mb "$mb") 的 $SWAPFILE 吗？" y || return 0
     fi
@@ -828,13 +935,13 @@ interactive_swappiness() {
     info " 范围 0-100，数值越小，系统越晚开始使用 swap。"
     info " ${DIM}Debian 默认 60，小内存 VPS 常用 10。$NC"
     printf '\n'
-    v=$(ask_value "swappiness" "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)" '^[0-9]+$')
+    v=$(ask_value "swappiness" "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)" '^[0-9]+$') || return 2
     printf '\n'
     set_swappiness "$v"
 }
 
 menu() {
-    local last=1
+    local last=1 rec
     while true; do
         menu_reset
         status_header
@@ -842,7 +949,11 @@ menu() {
             menu_item 1 "调整 swap 大小" "info|重新创建 $SWAPFILE"
             menu_item 2 "删除 swap"      "info|只删 $SWAPFILE，分区和 zram 不动"
         else
-            menu_item 1 "添加 swap"      "info|建议 $(human_mb "$(recommend_mb)")"
+            if rec=$(recommend_mb); then
+                menu_item 1 "添加 swap" "info|建议 $(human_mb "$rec")"
+            else
+                menu_item 1 "添加 swap" "warn|无法读取内存大小"
+            fi
             menu_item 2 "删除 swap"      "off|没有 $SWAPFILE"
         fi
         menu_item 3 "设置 swappiness" "info|当前 $(cat /proc/sys/vm/swappiness 2>/dev/null || echo 未知)"
@@ -864,8 +975,8 @@ main() {
     local action='' arg='' mb
     case ${1:-} in
         -a|--add)        action=add; shift; arg="$*" ;;
-        -r|--remove)     action=remove ;;
-        -s|--swappiness) action=swappiness; arg=${2:-} ;;
+        -r|--remove)     (( $# == 1 )) || die "删除操作不接受附加参数。"; action=remove ;;
+        -s|--swappiness) (( $# == 2 )) || die "请指定一个 swappiness 值。"; action=swappiness; arg=$2 ;;
         -h|--help)       usage; exit 0 ;;
         '') ;;
         *) usage >&2; die "未知参数：$1" ;;

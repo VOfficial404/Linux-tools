@@ -19,6 +19,7 @@ read_tty() { IFS= read -r READ_LINE || fail '输入耗尽'; }
 journalctl() { fail '禁止直接执行 journalctl'; }
 run() { args+=("$@"); }
 DIM='' NC='' YELLOW='' CYAN='' G_SEL='' ASSUME_YES=0
+TMP_POLICY=files
 ITEM_ID=(journal tmp) ITEM_TITLE=(日志 临时文件) ITEM_ON=(1 1)
 
 check_config() {
@@ -29,7 +30,7 @@ check_config() {
     configure_selected < <(printf '%s\n' "$@")
     plan=$(show_plan)
     step_journal
-    [[ $plan == *"超过 $tmp 天未用" ]] || fail "$plan"
+    [[ $plan == *"三个时间均超过 $tmp 天" && $plan == *fuser* ]] || fail "$plan"
     if [[ $days == 0 && $size == 0[KMG] ]]; then
         [[ $plan == *跳过日志清理* && ${#args[@]} == 0 ]] || fail "$plan"
         printf 'PASS 日志天数和大小均为 0 时不轮转也不清理\n'
@@ -68,3 +69,15 @@ choose_items_plain <<'INPUT' >/dev/null
 INPUT
 [[ ${ITEM_ON[*]} == '0 0 0 0 0 0 0 1 1 1' ]] || fail "编号 ${ITEM_ON[*]}"
 printf 'PASS 普通模式十进制编号及越界拒绝\n'
+
+read_tty() { return 1; }
+ask_value() { return 2; }
+JOURNAL_KEEP_DAYS=7 TMP_MAX_AGE_DAYS=7 DOCKER_LEVEL=1 RED=''
+ITEM_ON=(1)
+for id in journal tmp docker; do
+    ITEM_ID=("$id")
+    rc=0
+    configure_selected >/dev/null || rc=$?
+    (( rc == 2 )) || fail "$id 输入中断未取消"
+done
+printf 'PASS 参数读取中断取消清理\n'

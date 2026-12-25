@@ -91,12 +91,30 @@ for fault in mkdir temp write ln; do
     if grep -q '已写入' "$sandbox/log"; then fail '误报 cloud-init 成功'; fi
     no_temp
 done
+# 首次失败后系统名已经更改，重试不得再次调用 set_hostname。
+current_hostname() { builtin printf '%s\n' "$(<"$sandbox/name")"; }
+set_hostname() { fail '同名重试再次设置主机名'; }
+fault=mv
+if (main new) > "$sandbox/log" 2>&1; then fail '同名重试忽略 hosts 失败'; fi
+grep -Fq '主机名已经是 new，但更新' "$sandbox/log"
+printf '127.0.1.1 old.example old alias # keep\n' > "$HOSTS"
 fault=ln
 if (main new) > "$sandbox/log" 2>&1; then fail 'main 忽略 cloud-init 失败'; fi
+[[ $(<"$HOSTS") == $'127.0.1.1\tnew alias # keep' ]]
+all=("$HOSTS".bak.*)
 grep -Fq '但配置 cloud-init 失败' "$sandbox/log"
 fault=''
 (main new) > "$sandbox/log" 2>&1
 grep -Fxq 'preserve_hostname: true' "$CLOUD_KEEP"
+printf '  127.0.1.1   new alias # local' > "$HOSTS"
+fault=backup
+(main new) > "$sandbox/log" 2>&1
+[[ $(<"$HOSTS") == '  127.0.1.1   new alias # local' ]]
+unchanged=("$HOSTS".bak.*)
+(( ${#all[@]} == ${#unchanged[@]} )) || fail '重复同步生成多余备份'
+if grep -Eq '已更新|已写入|已改为' "$sandbox/log"; then fail '同名误报修改'; fi
+fault=''
+info 'PASS 同名重试修复 hosts 和 cloud-init，保留别名且无重复写入'
 printf 'preserve_hostname: false\n' > "$CLOUD_KEEP"
 keep_with_cloud_init > "$sandbox/log" 2>&1
 [[ $(<"$CLOUD_KEEP") == 'preserve_hostname: false' ]] || fail '覆盖手工配置'

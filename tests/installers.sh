@@ -22,7 +22,7 @@ checksum=$(sed -n '/^expected=$(curl/,/die "校验和不匹配/p' Debian/golong.
 swap_go=$(sed -n '/^if \[\[ -e \$INSTALL_DIR\/go /,/^rm -rf -- "\$temp_dir\/previous"/p' Debian/golong.sh)
 import_q=$(sed -n '/^import_gpg_key() {/,/^}/p' Debian/q.sh)
 update_docker=$(sed -n '/^    apt_get -o APT::Update/,/^    apt_get install -y "${PACKAGES/p' Debian/docker.sh)
-write_config=$(sed -n '/^    local tmp$/,/^    # 官方服务用/p' Debian/singbox.sh)
+write_config=$(sed -n '/^backup_file() {/,/^}/p' Debian/singbox.sh)
 check_key=$(sed -n '/^if ! gpg --show-keys --with-colons/,/^fi$/p' Debian/xanmod-kernel.sh)
 for part in "$checksum" "$swap_go" "$import_q" "$update_docker" "$write_config" "$check_key"; do
     [[ -n $part ]] || exit 1
@@ -115,14 +115,9 @@ failed_update() {
 expect 1 failed_update
 
 failed_config() {
-    local CONFIG_FILE=Debian/singbox.sh SB_DIR=Debian bak='' ib='[]'
-    install() { :; }
-    mktemp() { printf /dev/null; }
     cp() { return 1; }
-    rm() { :; }
-    jq() { exit 24; }
-    mv() { exit 25; }
     eval "$write_config"
+    backup_file Debian/singbox.sh /dev/null
 }
 expect 1 failed_config
 

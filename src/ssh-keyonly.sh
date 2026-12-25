@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+exit 2 # @template
+#
+# SSH 禁止密码登录，只允许密钥登录（Debian 12 / 13）
+#
+# 用法：
+#   sudo bash ssh-keyonly.sh            交互式菜单
+#   sudo bash ssh-keyonly.sh --status   只查看当前实际生效的登录设置
+#   sudo bash ssh-keyonly.sh --restore  删除本脚本的配置，恢复原来的登录方式
+#
+# 做法：不改 /etc/ssh/sshd_config 本身，只写一个单独的文件
+# /etc/ssh/sshd_config.d/00-linux-tools-keyonly.conf，恢复时删掉它即可。
+#   * sshd 对同一个选项只认第一次出现的值。Debian 的 sshd_config 开头就 Include 了 sshd_config.d/*.conf，
+#     文件名用 00 开头，能排在 cloud-init 写的 50-cloud-init.conf（常见内容 PasswordAuthentication yes）前面
+#
+# 与常见教程的不同：
+#   * 不设 UsePAM no。Debian 上关掉 PAM 后，登录面板（pam_motd）、资源限制（pam_limits）、
+#     systemd 登录会话都会失效。关掉 KbdInteractiveAuthentication 后，PAM 就不会再询问密码
+#   * ChallengeResponseAuthentication 从 OpenSSH 8.7 起改名为 KbdInteractiveAuthentication，这里用新名字
+#   * 应用前检查各用户有没有可用的公钥，一把都没有就拒绝，避免把自己锁在外面
+#   * 写入后先用 sshd -t 检查语法、用 sshd -T 确认真的生效，不对就自动撤销；最后 reload 而不是 restart，
+#     已经连着的会话不受影响。Debian 的服务名是 ssh，sshd 只是别名
+
+set -uo pipefail
+
+CONF_DIR="/etc/ssh/sshd_config.d"
+CONF="$CONF_DIR/00-linux-tools-keyonly.conf"
+MAIN_CONF="/etc/ssh/sshd_config"
+SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
+
+# @include lib/ui.sh
+# @include lib/input.sh
+
+# @include lib/menu.sh
+
+usage() {
+    cat <<EOF
+用法: sudo bash ${0##*/} [选项]
+
+  （不带参数）   打开交互式菜单
+  --status       查看 sshd -T 解析的 SSH 登录设置
+  --restore      删除本脚本的配置，恢复原来的登录方式
+  -h, --help     显示本帮助
+EOF
+}
+
+# -----------------------------------------------------------------------------
+# 读取 sshd 实际生效的配置
+# -----------------------------------------------------------------------------
+# sshd -t / -T 需要这个目录；sshd 没在运行时可能不存在
+prep_sshd() { [[ -d /run/sshd ]] || mkdir -p -m 0755 /run/sshd; }
+
+SSHD_T=''
+load_effective() { prep_sshd; SSHD_T=$("$SSHD" -T 2>/dev/null) || SSHD_T=''; }
+
+# eff <选项名，小写>：取 sshd -T 输出里的值
+eff() { awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print; exit }' <<<"$SSHD_T"; }
+
+yn_text() {
+    case $1 in
+        yes) printf '允许' ;;
+        no)  printf '禁止' ;;
+        *)   printf '%s' "${1:-未知}" ;;
+    esac
+}
+
+# 当前是哪个用户在操作（通过 sudo 时取原用户）
+current_user() { printf '%s' "${SUDO_USER:-root}"; }
+
+# 可以登录的用户：root，以及 UID ≥ 1000、shell 不是 nologin/false 的普通用户
+login_users() {
+    getent passwd | awk -F: '$1 == "root" || ($3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/) { print $1 }'
+}
+
+# keys_of <用户>：该用户 authorized_keys 里有效公钥的数量（按 sshd 的 AuthorizedKeysFile 设置查找）
+keys_of() {
+    local user=$1 home files f n=0
+    home=$(getent passwd "$user" | cut -d: -f6)
+    [[ -n $home ]] || { echo 0; return; }
+    files=$(eff authorizedkeysfile)
+    [[ -n $files ]] || files=".ssh/authorized_keys .ssh/authorized_keys2"
+    for f in $files; do      # 这里需要按空格拆分，故意不加引号
+        f=${f//"%h"/$home}
+        f=${f//"%u"/$user}
+        [[ $f == /* ]] || f="$home/$f"
+        [[ -f $f ]] || continue
+        n=$(( n + $(ssh-keygen -lf "$f" 2>/dev/null | wc -l) ))
+    done
+    echo "$n"
+}
+
+# yn_badge <yes|no> <yes 时的级别> <no 时的级别>：允许 / 禁止，带颜色，放进 BADGE
+yn_badge() {
+    case $1 in
+        yes) badge "$2|允许" ;;
+        no)  badge "$3|禁止" ;;
+        *)   badge "info|$(yn_text "$1")" ;;
+    esac
+}
+
+# status_rows：当前实际生效的登录设置，每行放进 STATUS_ROWS；读不到 sshd 配置时返回 1
+status_rows() {
+    STATUS_ROWS=()
+    load_effective
+    if [[ -z $SSHD_T ]]; then
+        STATUS_ROWS=(" $RED$G_ERR 无法读取 sshd 配置（sshd -T 失败），配置文件可能有错误$NC")
+        return 1
+    fi
+    KV_W=12
+    yn_badge "$(eff passwordauthentication)" warn on;        kv 密码登录 "$BADGE";     STATUS_ROWS+=("$KV")
+    yn_badge "$(eff kbdinteractiveauthentication)" warn on;  kv 键盘交互登录 "$BADGE ${DIM}（PAM 通过它询问密码）$NC"; STATUS_ROWS+=("$KV")
+    yn_badge "$(eff pubkeyauthentication)" on danger;        kv 密钥登录 "$BADGE";     STATUS_ROWS+=("$KV")
+    yn_badge "$(eff permitemptypasswords)" danger on;        kv 空密码登录 "$BADGE";   STATUS_ROWS+=("$KV")
+    kv "root 登录" "$(eff permitrootlogin)";                                         STATUS_ROWS+=("$KV")
+    if [[ -f $CONF ]]; then
+        if [[ $(eff passwordauthentication) != no || $(eff kbdinteractiveauthentication) != no || $(eff pubkeyauthentication) != yes ]]; then
+            badge "warn|配置存在，但未确认仅允许密钥登录"
+        elif systemctl is-active --quiet ssh.service sshd.service ssh.socket 2>/dev/null; then
+            badge "on|配置符合预期 $G_DOT $CONF"
+        else
+            badge "warn|配置符合预期，未检测到活动 SSH 服务或套接字"
+        fi
+    else
+        badge "off|未应用"
+    fi
+    kv 本脚本配置 "$BADGE"; STATUS_ROWS+=("$KV")
+}
+
+# show_status：直接打印（--status 用）
+show_status() {
+    local rc=0
+    status_rows || rc=1
+    title_line "SSH 登录方式"
+    term_size; hr "$UI_W"
+    printf '%s %s（sshd -T 解析的配置）%s\n%s\n' "$TITLE" "$DIM" "$NC" "$HR"
+    printf '%s\n' "${STATUS_ROWS[@]}"
+    printf '%s\n' "$HR"
+    return $rc
+}
+
+# -----------------------------------------------------------------------------
+# 应用 / 恢复
+# -----------------------------------------------------------------------------
+reload_ssh() {
+    local unit
+    for unit in ssh sshd; do
+        if systemctl is-active --quiet "$unit.service" 2>/dev/null; then
+            systemctl reload "$unit.service" && return 0
+            warn "systemctl reload $unit 失败"
+            return 1
+        fi
+    done
+    if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        info " ssh 由 ssh.socket 按需启动，新连接会自动使用新配置。"
+        return 0
+    fi
+    warn "没有找到活动的 SSH 服务或套接字，无法确认重载。"
+    return 1
+}
+
+enable_keyonly() {
+    local actual
+    if [[ -n $2 ]]; then
+        if [[ -s $MAIN_CONF ]]; then
+            sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$MAIN_CONF" || return 1
+        else
+            printf '%s\n' 'Include /etc/ssh/sshd_config.d/*.conf' > "$MAIN_CONF" || return 1
+        fi
+    fi
+    "$SSHD" -t || return 1
+    load_effective
+    actual=$(eff permitrootlogin)
+    [[ -n $SSHD_T && $(eff passwordauthentication) == no &&
+       $(eff kbdinteractiveauthentication) == no && $(eff pubkeyauthentication) == yes &&
+       ${actual/without-password/prohibit-password} == "$1" ]]
+}
+
+# apply_keyonly <root 登录方式：prohibit-password | no | keep>
+apply_keyonly() {
+    local root_mode=$1 me u n total=0 saved='' backup='' tmp
+    me=$(current_user)
+    load_effective
+    [[ -n $SSHD_T ]] || { warn "无法读取 sshd 配置（sshd -T 失败），请先修好现有配置。"; return 1; }
+
+    # keep 也要保留旧 drop-in 本身提供的 root 设置。
+    if [[ $root_mode == keep ]]; then
+        root_mode=$(eff permitrootlogin)
+        root_mode=${root_mode/without-password/prohibit-password}
+    fi
+    case $root_mode in
+        yes|no|prohibit-password|forced-commands-only) ;;
+        *) warn "无法确定 root 登录方式，已取消。"; return 1 ;;
+    esac
+
+    # ---- 防止把自己锁在外面 -------------------------------------------------
+    section "各用户已配置的公钥"
+    while read -r u; do
+        n=$(keys_of "$u")
+        if [[ $u == root && ($root_mode == no || $root_mode == forced-commands-only) ]]; then
+            badge "off|$n 把（root 不能登录交互式终端）"
+            kv "$u" "$BADGE" 16; info "$KV"
+            continue
+        fi
+        total=$(( total + n ))
+        if (( n )); then
+            badge "on|$n 把"
+        else
+            badge "warn|没有公钥，禁止密码后将无法登录"
+        fi
+        kv "$u" "$BADGE" 16; info "$KV"
+    done < <(login_users)
+    printf '\n'
+
+    if (( total == 0 )); then
+        warn "没有任何可登录的用户配置了公钥，现在禁止密码登录会把所有人锁在外面，已取消。"
+        warn "请先用菜单里的「添加公钥」，并确认用密钥能登录。"
+        return 1
+    fi
+    if [[ ! ($me == root && $root_mode == no) ]] && (( $(keys_of "$me") == 0 )); then
+        warn "你当前使用的用户 $me 没有公钥，禁止密码登录后 $me 将无法登录。"
+        ask_yn "仍要继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+    fi
+    if grep -qsiE '^[[:space:]]*Match[[:space:]]' "$MAIN_CONF" "$CONF_DIR"/*.conf; then
+        warn "sshd 配置里有 Match 段，它可能为部分用户或来源重新打开密码登录，请自行检查。"
+    fi
+
+    printf '\n'
+    ask_yn "确认禁止 SSH 密码登录吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+
+    # 暂存文件不匹配 *.conf，写完并设置权限后再替换。
+    mkdir -p -- "$CONF_DIR" || return 1
+    tmp=$(mktemp "$CONF.new.XXXXXXXX") || return 1
+    if ! printf '%s\n' '# 由 Linux-tools ssh-keyonly.sh 生成。' \
+        'PubkeyAuthentication yes' 'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' 'PermitEmptyPasswords no' \
+        "PermitRootLogin $root_mode" > "$tmp" || ! chmod 644 "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' "$MAIN_CONF" || {
+        if [[ $? != 1 ]] || ! backup=$(mktemp "$MAIN_CONF.bak.XXXXXXXX") ||
+           ! cp -a -- "$MAIN_CONF" "$backup"; then
+            rm -f -- "$tmp" "$backup"
+            return 1
+        fi
+    }
+    if [[ -e $CONF || -L $CONF ]]; then
+        if ! saved=$(mktemp "$CONF.save.XXXXXXXX") || ! mv -fT -- "$CONF" "$saved"; then
+            rm -f -- "$tmp" "$saved" "$backup"
+            return 1
+        fi
+    fi
+    if mv -fT -- "$tmp" "$CONF" && enable_keyonly "$root_mode" "$backup" && reload_ssh; then
+        [[ -z $saved ]] || rm -f -- "$saved"
+        [[ -z $backup ]] || info " 已添加 Include，主配置备份在 $backup"
+    else
+        warn "写入、校验或重载 SSH 配置失败，正在撤销修改，请保留当前会话。"
+        if [[ -n $saved ]]; then
+            mv -fT -- "$saved" "$CONF" || warn "请从 $saved 手动还原 $CONF。"
+        else
+            rm -f -- "$CONF" || warn "请手动删除 $CONF。"
+        fi
+        if [[ -n $backup ]]; then
+            mv -fT -- "$backup" "$MAIN_CONF" || warn "请从 $backup 手动还原 $MAIN_CONF。"
+        fi
+        rm -f -- "$tmp"
+        return 1
+    fi
+    ok "已禁止 SSH 密码登录，现在只能用密钥登录。"
+    printf '\n %s%s 不要关闭当前这个 SSH 窗口！%s先另开一个终端测试：\n\n' "$RED$BOLD" "$G_WARN" "$NC"
+    info "   1. 用密钥能登录"
+    info "      $CYAN ssh $me@<服务器IP>$NC"
+    info "   2. 密码会被拒绝，应该提示 Permission denied (publickey)"
+    info "      $CYAN ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password $me@<服务器IP>$NC"
+    printf '\n'
+    info " 如果登不上，在当前窗口（或服务商的 VNC / 控制台）执行下面这行即可恢复："
+    info "   $CYAN rm -f $CONF && systemctl reload ssh$NC"
+}
+
+restore_login() {
+    if [[ ! -f $CONF ]]; then
+        info " 没有应用过本脚本的配置，无需恢复。"
+        return 0
+    fi
+    # 同目录暂存，避开 *.conf，失败时原样移回。
+    local saved
+    prep_sshd || return 1
+    saved=$(mktemp "$CONF.restore.XXXXXXXX") || return 1
+    mv -fT -- "$CONF" "$saved" || { rm -f -- "$saved"; return 1; }
+    if ! "$SSHD" -t || ! reload_ssh; then
+        if mv -fT -- "$saved" "$CONF"; then
+            warn "恢复登录设置失败，已放回 $CONF，请核对服务状态。"
+        else
+            warn "恢复登录设置失败，请从 $saved 手动还原 $CONF。"
+        fi
+        return 1
+    fi
+    rm -f -- "$saved" || return 1
+    ok "已删除 $CONF，恢复为系统原来的登录设置。"
+    load_effective
+    if [[ $(eff passwordauthentication) == no && $(eff kbdinteractiveauthentication) == no ]]; then
+        info " 注意：系统的其他配置本身就禁止了密码登录，所以现在仍然是禁止的。"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# 添加公钥
+# -----------------------------------------------------------------------------
+add_key() {
+    local user home group key tmp dir file fp
+    page "SSH 禁止密码登录 $G_ARROW 添加公钥"
+    info " 在你自己的电脑上执行 ${CYAN}ssh-keygen -t ed25519$NC 生成密钥，"
+    info " 然后把 .pub 文件里的那一行粘贴到这里。"
+    printf '\n'
+    user=$(ask_value "给哪个用户添加" "$(current_user)" '^[a-z_][a-z0-9_.-]*$' '用户名应以小写字母或下划线开头。') || return 2
+    home=$(getent passwd "$user" | cut -d: -f6)
+    [[ -n $home && -d $home ]] || { warn "用户 $user 不存在或没有家目录。"; return 1; }
+    group=$(id -gn "$user")
+
+    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || return 1
+    key=$READ_LINE
+    printf '\n'
+    if [[ $key == -----* ]]; then
+        warn "这是私钥！私钥不要发给任何服务器，请粘贴 .pub 文件里的公钥。"
+        return 1
+    fi
+    tmp=$(mktemp) || return 1
+    printf '%s\n' "$key" > "$tmp"
+    if ! fp=$(ssh-keygen -lf "$tmp" 2>/dev/null); then
+        rm -f -- "$tmp"
+        warn "这不是有效的公钥，没有添加。"
+        return 1
+    fi
+    rm -f -- "$tmp"
+
+    dir="$home/.ssh"
+    file="$dir/authorized_keys"
+    # sshd 默认的 StrictModes 要求 .ssh 是 700、authorized_keys 不能被别人写
+    install -d -m 700 -o "$user" -g "$group" "$dir"
+    if [[ -f $file ]] && grep -qxF -- "$key" "$file"; then
+        info " 这把公钥已经在 $file 里了。"
+        return 0
+    fi
+    # 原文件最后一行没有换行时先补上，否则新公钥会接在上一行末尾
+    [[ -s $file && -n $(tail -c 1 "$file") ]] && echo >> "$file"
+    printf '%s\n' "$key" >> "$file"
+    chown "$user:$group" "$file"
+    chmod 600 "$file"
+    ok "已添加到 $file（$(awk '{ print $2, $NF }' <<<"$fp")）"
+}
+
+# -----------------------------------------------------------------------------
+# 交互式菜单
+# -----------------------------------------------------------------------------
+interactive_apply() {
+    local mode crumb="SSH 禁止密码登录 $G_ARROW 禁止密码"
+    menu_reset
+    MENU_HEADER=(" 禁止密码登录后，root 用什么方式登录？")
+    menu_item 1 "只允许密钥"   "on|prohibit-password，推荐"
+    menu_item 2 "完全禁止 root" "warn|no，需要另有一个能 sudo 的普通用户"
+    menu_item 3 "不修改"       "info|保持 root 现在的设置"
+    menu_blank
+    menu_item 0 "返回"
+    menu_run "$crumb" 0 1
+    case $MENU_CHOICE in
+        1) mode=prohibit-password ;;
+        2) mode=no ;;
+        3) mode=keep ;;
+        *) return 2 ;;   # 返回上一层，不用停下来
+    esac
+    page "$crumb"
+    if [[ $mode == no && $(current_user) == root ]]; then
+        warn "你现在是用 root 登录的，完全禁止 root 后将不能再用 root 登录。"
+        ask_yn "仍要继续吗？" n || return 0
+    fi
+    apply_keyonly "$mode"
+}
+
+menu() {
+    local last=1
+    while true; do
+        menu_reset
+        status_rows
+        MENU_HEADER=("${STATUS_ROWS[@]}")
+        if [[ -f $CONF ]]; then
+            menu_item 1 "重新应用"   "info|再检查一遍公钥并写入配置"
+        else
+            menu_item 1 "禁止密码登录" "info|只允许密钥，应用前检查公钥"
+        fi
+        menu_item 2 "添加公钥"     "info|写入 ~/.ssh/authorized_keys"
+        if [[ -f $CONF ]]; then
+            menu_item 3 "恢复原来的登录方式" "info|删除本脚本的配置"
+        else
+            menu_item 3 "恢复原来的登录方式" "off|没有应用过"
+        fi
+        menu_blank
+        menu_item 0 "$BACK_LABEL"
+        menu_run "SSH 禁止密码登录" 0 "$last"
+        last=$MENU_CHOICE
+        case $MENU_CHOICE in
+            1) interactive_apply; [[ $? == 2 ]] && continue ;;
+            2) add_key ;;
+            3)
+                page "SSH 禁止密码登录 $G_ARROW 恢复"
+                ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; restore_login; } ;;
+            *) clear_screen; return 0 ;;
+        esac
+        pause
+    done
+}
+
+main() {
+    local action=''
+    case ${1:-} in
+        --status)  action=status ;;
+        --restore) action=restore ;;
+        -h|--help) usage; exit 0 ;;
+        '') ;;
+        *) usage >&2; die "未知参数：$1" ;;
+    esac
+    [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
+    [[ -x $SSHD ]] || die "没有找到 sshd，请先安装 openssh-server。"
+
+    case $action in
+        status)  show_status ;;
+        restore) restore_login ;;
+        '')
+            (( HAVE_TTY )) || die "需要交互式终端。"
+            menu ;;
+    esac
+}
+
+main "$@"
