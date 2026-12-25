@@ -35,7 +35,7 @@ jobs:
           tar -cf - -- build.sh menu.sh linux-tools.sh ssh-check.sh Debian lib src tests update-motd |
             runuser -u nobody -- tar -xf - -C "$work" --no-same-owner --no-same-permissions
           cd "$work"
-          runuser -u nobody -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" bash -ec '
+          runuser -u nobody -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$work" GITHUB_ACTIONS=true bash -ec '
             shellcheck --shell=bash --severity=error build.sh lib/*.sh menu.sh ssh-check.sh Debian/*.sh
             shellcheck --shell=sh --severity=error update-motd/*
             bash tests/check.sh

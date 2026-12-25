@@ -2,7 +2,8 @@
 # 只抽取待测函数，主机操作全部模拟，文件操作限定在仓库内。
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
-sandbox=$(mktemp -d "$PWD/.hostname.XXXXXXXX")
+# 路径特意带 OK，防止错误日志中的备份路径被识别成成功提示。
+sandbox=$(mktemp -d "$PWD/.hostname.OK.XXXXXXXX")
 trap 'rm -rf -- "$sandbox"' EXIT
 export TMPDIR="$sandbox"
 HOSTS="$sandbox/hosts"
@@ -57,6 +58,7 @@ chmod 640 "$HOSTS"
 attrs=$(stat -c '%a:%u:%g' "$HOSTS")
 cp "$HOSTS" "$sandbox/original"
 update_hosts web.example old > "$sandbox/log"
+grep -q '^OK ' "$sandbox/log" || fail '更新成功却没有成功提示'
 printf '127.0.0.1 localhost\n127.0.1.1\tweb.example web\n# keep\n' > "$sandbox/expected"
 cmp "$HOSTS" "$sandbox/expected"
 [[ $(stat -c '%a:%u:%g' "$HOSTS") == "$attrs" ]] || fail '权限或属主变化'
@@ -74,7 +76,7 @@ info 'PASS 替换、权限、唯一备份、无末尾换行时追加'
 for fault in backup cp temp cat awk chown chmod mv; do
     if update_hosts changed node > "$sandbox/log" 2>&1; then fail "$fault 返回成功"; fi
     cmp "$HOSTS" "$sandbox/expected"
-    if grep -q 'OK' "$sandbox/log"; then fail "$fault 误报成功"; fi
+    if grep -q '^OK ' "$sandbox/log"; then fail "$fault 误报成功"; fi
     no_temp
 done
 info 'PASS 备份、生成、权限、替换失败均保留原文件'
