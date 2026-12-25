@@ -1,6 +1,6 @@
 # Linux-tools 维护交接
 
-本轮终端界面重构以 `f33cb0a` 为基线。面向 Debian 12 和 13，正式运行入口是仓库根目录的 `menu.sh`、`linux-tools.sh`、`ssh-check.sh` 以及 `Debian/*.sh`。用法见[使用手册](docs/README.md)，已验证范围和剩余注意事项见[审查记录](docs/REVIEW.md)。
+本轮修复和性能优化以 `ba7227b` 为基线。面向 Debian 12 和 13，正式运行入口是仓库根目录的 `menu.sh`、`linux-tools.sh`、`ssh-check.sh` 以及 `Debian/*.sh`。用法见[使用手册](docs/README.md)，已验证范围和剩余注意事项见[审查记录](docs/REVIEW.md)。
 
 ## 改动入口
 
@@ -8,11 +8,12 @@
 |---|---|---|
 | 主菜单、只读预览、下载、登录面板安装 | `src/menu.sh` | 保留编号 1–16 和退出键 0。17、18 已移除。只读预览在分派前返回，不调用业务脚本。在线菜单优先读同目录脚本，整合版只用内置副本。 |
 | 终端排版和操作 | `lib/ui.sh`、`lib/input.sh`、`lib/menu.sh` | 按中文显示宽度计算。单独区分空行和 EOF。检查窄屏、纯文本、无色、Ctrl-D、刷新及返回。 |
+| 操作日志 | `lib/log.sh`、`src/` | 交互操作用 `lt_run`，单次安装在确认后用 `lt_log_begin` 并由原有 EXIT 处理器先执行 `lt_log_finish "$?"`。操作名取源码常量，禁止传入原始命令、参数或错误文本。预演和只读入口不落盘，测试须隔离日志目录。 |
 | 系统维护、软件安装 | `src/` 下同名模板 | 关键写入和服务变更显式检查结果。保留独立帮助与非交互用法，失败后只清理本次创建的文件。 |
 | Swap 与 XanMod | `lib/swap.sh`、`src/swap.sh`、`src/xanmod-kernel.sh` | 只有 Swap 管理入口可调整已有文件。`activate_swap` 返回 3 表示新文件已经启用但持久化失败，不能当作普通临时文件删除。 |
 | 软件卸载 | `lib/service.sh`、`src/docker.sh`、`src/singbox.sh` | 查询、停服、卸包和复查均成功才进入删除确认。数据和配置默认保留。残留清理需先排除仍有服务或其他安装来源的情况。 |
 | 内核维护与恢复 | `lib/kernel.sh`、`src/cve-*.sh` | 版本判断保留各自规则。恢复失败保留状态文件，提示用户核查。 |
-| 登录面板 | `update-motd/` | 由 `/bin/sh` 运行，用 dash 检查。 |
+| 登录面板 | `src/menu.sh`、`update-motd/` | 面板脚本由 `/bin/sh` 运行，用 dash 检查。面板文件按 `/var/lib/linux-tools-motd/` 下的记录核验，禁止只凭文件名删除。测试时把状态、文件、目录和备份四个路径都指向私有临时目录。 |
 | 构建与测试 | `build.sh`、`tests/`、`.github/workflows/check.yml` | 发布文件由模板生成。新增功能时同步清单、依赖顺序、菜单编号和回归。 |
 
 ## 界面维护
@@ -42,11 +43,13 @@ git status --short
 
 | 测试 | 覆盖范围 |
 |---|---|
+| `tests/args-keys.sh`、`tests/orphans.sh` | 拒绝附加参数，公钥写入的权限、替换及回滚，APT 移除名单复核。依赖清理不得代替旧内核步骤，最终清单中仍有旧内核或头文件就跳过本次依赖清理。Linux 安装了 `ssh-keygen` 和 `flock` 时会在临时家目录增加真实文件测试。 |
+| `tests/operations.sh`、`tests/metrics.sh` | 日志权限、脱敏、失败与退出码、预演零写入、清理排除目录，资源缺失、超时和刷新次数。 |
 | `tests/ui.sh`、`tests/navigation.sh`、`tests/terminal.py` | 16 项在 9 种尺寸下的 144 帧、快捷键、无效编号、详情、上传确认与 Go 环境文件。Linux 伪终端覆盖两个入口的彩色、无色 ASCII 和普通模式。 |
 | `tests/submenus.sh` | 从发布文件提取菜单函数，在 80、36、24 列检查子菜单、清理风险、取消删除登录标志、Swap 读数及回退。 |
 | `tests/clear-input.sh`、`tests/cleanup-errors.sh` | 容量解析、传给日志工具的参数、预演、临时文件策略和部分失败汇总。 |
-| `tests/maintenance.sh`、`tests/swap-failures.sh` | Swap 权限、签名、挂载表、激活与回滚、XanMod 取消、SSH 配置恢复。 |
-| `tests/hostname.sh`、`tests/recovery.sh` | 同名重试、hosts 和 cloud-init、SSH 服务和网卡状态恢复。 |
+| `tests/maintenance.sh`、`tests/swap-failures.sh` | Swap 权限、签名、挂载表、激活与回滚、XanMod 取消、SSH 管理员资格与配置恢复。以模拟的 sudo 策略检查公钥和权限属于同一用户。 |
+| `tests/hostname.sh`、`tests/recovery.sh` | 同名重试、hosts 和 cloud-init、SSH 服务和网卡状态恢复。日志另由 `tests/operations.sh` 同时核对实际恢复调用和写入结果。 |
 | `tests/installers.sh`、`tests/services.sh` | 软件源、安装失败、卸载和残留处理、配置与服务失败恢复。 |
 | `tests/detection.sh`、`tests/menu.sh` | 版本与容器判断、下载失败、17 个内置文件、登录面板和交互中断。 |
 

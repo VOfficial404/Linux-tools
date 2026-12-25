@@ -40,6 +40,7 @@ MIN_VERSION="1.12.0"   # AnyTLS 入站从 1.12.0 开始支持
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # @include lib/menu.sh
 
@@ -304,7 +305,7 @@ configure() {
     local ib='[]' ci='{}' c
 
     if ! sb_installed; then
-        install_singbox || return 1
+        lt_run singbox.install install_singbox || return 1
     fi
     if ! dpkg --compare-versions "$(sb_version)" ge "$MIN_VERSION" 2>/dev/null; then
         warn "当前 sing-box 版本 $(sb_version) 不支持 AnyTLS（需要 $MIN_VERSION 以上），请先用菜单升级。"
@@ -383,7 +384,7 @@ configure() {
     fi
 
     step "暂存并检查配置..."
-    apply_config "$ib" "$ci" "$asni" || { warn "更新失败，请检查配置和服务状态。"; return 1; }
+    lt_run singbox.configure apply_config "$ib" "$ci" "$asni" || { warn "更新失败，请检查配置和服务状态。"; return 1; }
     ok "sing-box 已按新配置启动"
     open_firewall $rp $ap      # 故意不加引号：没配置的协议端口为空，不传
     show_links
@@ -434,9 +435,9 @@ manage_service() {
     menu_item 0 "返回"
     menu_run "$crumb" 0 "$def"
     case $MENU_CHOICE in
-        1) page "$crumb"; systemctl enable --now "$SERVICE" && ok "已启动" ;;
-        2) page "$crumb"; systemctl stop "$SERVICE" && ok "已停止" ;;
-        3) page "$crumb"; systemctl restart "$SERVICE" && ok "已重启" ;;
+        1) page "$crumb"; lt_run singbox.start systemctl enable --now "$SERVICE" && ok "已启动" ;;
+        2) page "$crumb"; lt_run singbox.stop systemctl stop "$SERVICE" && ok "已停止" ;;
+        3) page "$crumb"; lt_run singbox.restart systemctl restart "$SERVICE" && ok "已重启" ;;
         *) return 2 ;;
     esac
 }
@@ -457,20 +458,24 @@ uninstall() {
     removal_units "$SERVICE" || return 1
     if (( ! ${#installed[@]} )); then
         check_leftovers sing-box || return 1
-        ask_yn "未检测到 sing-box 软件包，逐项检查上次保留的文件吗？" n || return 0
+        ask_yn "未检测到 sing-box 软件包，逐项检查上次保留的文件吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
         leftovers=1
     else
-        ask_yn "卸载 sing-box 吗？" n || return 0
+        ask_yn "卸载 sing-box 吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
         stop_and_remove "${candidates[@]}" || return 1
     fi
+    local cleaned=0
     if ask_yn "同时删除配置、证书和节点信息（$SB_DIR、$INFO_FILE）吗？" n; then
         rm -rf -- "$SB_DIR" || return 1
         rm -f -- "$INFO_FILE" || return 1
+        cleaned=1
     fi
     if ask_yn "同时删除 sing-box 的 apt 软件源吗？" n; then
         rm -f -- "$SOURCE_LIST" "$KEYRING" || return 1
+        cleaned=1
     fi
-    if (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
+    if (( leftovers && ! cleaned )); then LT_LOG_RESULT=cancelled; info " 已保留全部残留文件。"
+    elif (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
 }
 
 # -----------------------------------------------------------------------------
@@ -534,8 +539,8 @@ menu() {
             2) page "sing-box $G_ARROW 节点链接"; show_links ;;
             3) manage_service; [[ $? == 2 ]] && continue ;;
             4) page "sing-box $G_ARROW 状态和日志"; show_logs ;;
-            5) page "sing-box $G_ARROW 安装 / 升级"; install_singbox ;;
-            6) page "sing-box $G_ARROW 卸载与残留检查"; uninstall ;;
+            5) page "sing-box $G_ARROW 安装 / 升级"; lt_run singbox.install install_singbox ;;
+            6) page "sing-box $G_ARROW 卸载与残留检查"; lt_run singbox.uninstall uninstall ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -544,17 +549,18 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --install) action=install ;;
         --link)    action=link ;;
         -h|--help) usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
 
     case $action in
-        install) install_singbox ;;
+        install) lt_run singbox.install install_singbox ;;
         link)    show_links ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。"
@@ -562,4 +568,5 @@ main() {
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

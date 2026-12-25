@@ -25,7 +25,9 @@ set -uo pipefail
 # 通过管道或 bash -c 运行时没有脚本路径，此时不找本地仓库
 BASE_DIR=''
 if [[ -n ${BASH_SOURCE[0]:-} && -f ${BASH_SOURCE[0]} ]]; then
-    BASE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    BASE_DIR=${BASH_SOURCE[0]%/*}
+    [[ $BASE_DIR != "${BASH_SOURCE[0]}" ]] || BASE_DIR=.
+    BASE_DIR=$(cd -- "${BASE_DIR:-/}" && pwd) || BASE_DIR=''
 fi
 
 # 在线下载地址，可用环境变量改成自己的分支或镜像
@@ -54,6 +56,7 @@ BUNDLED=0  # build.sh 在嵌入子脚本时置为 1
 MOTD_FILE="/etc/motd"
 MOTD_DIR="/etc/update-motd.d"
 MOTD_BACKUP="/etc/motd.bak-linux-tools"
+MOTD_STATE=/var/lib/linux-tools-motd
 
 # 退出时删除临时目录，并恢复光标和终端设置（方向键菜单会隐藏光标）
 TUI=0
@@ -81,6 +84,7 @@ declare -A MOTD_URL=(
 # -----------------------------------------------------------------------------
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # 退出时要恢复的终端设置
 (( TUI )) && { STTY_SAVED=$(stty -g </dev/tty 2>/dev/null) || STTY_SAVED=''; }
@@ -201,7 +205,14 @@ run_script() {
     local envs=() path rel rc
     while [[ ${1:-} =~ ^[A-Z_][A-Z0-9_]*= ]]; do envs+=("$1"); shift; done
     rel=$1; shift
-    path=$(fetch_script "$rel") || return 127
+    if ! path=$(fetch_script "$rel"); then
+        # 预演和只读检查不写日志。成功启动后，由子脚本按具体操作记录。
+        if [[ $rel != "$SSH_CHECK" && ${1:-} != --dry-run ]]; then
+            lt_log_begin "fetch.${rel##*/}"
+            lt_log_finish 127
+        fi
+        return 127
+    fi
 
     run_banner "运行 $rel${1:+ $*}"
     printf '\n'
@@ -235,52 +246,76 @@ detect_system() {
         )
     fi
     ARCH=$(uname -m)
-    IS_CONTAINER=0
-    if [[ -f /.dockerenv ]] || systemd-detect-virt --quiet --container 2>/dev/null; then
-        IS_CONTAINER=1
+    IFS= read -r MENU_KERNEL 2>/dev/null </proc/sys/kernel/osrelease || MENU_KERNEL=$(uname -r)
+    IS_CONTAINER=0 VIRT=''
+    [[ ! -f /.dockerenv ]] || IS_CONTAINER=1
+    if command -v systemd-detect-virt >/dev/null; then
+        if (( ! IS_CONTAINER )) && systemd-detect-virt --quiet --container 2>/dev/null; then IS_CONTAINER=1; fi
+        VIRT=$(systemd-detect-virt 2>/dev/null) || VIRT=''
+        if [[ $VIRT == none ]]; then VIRT='物理机'; fi
     fi
-    VIRT=$(systemd-detect-virt 2>/dev/null) || VIRT=''
-    [[ $VIRT == none ]] && VIRT='物理机'
 }
 
+# 只限制菜单状态探测，不干预实际操作。Debian 的 coreutils 提供 timeout。
+menu_probe() {
+    if command -v timeout >/dev/null; then timeout -k 1 2 "$@"; else "$@"; fi
+}
+
+# 状态直接写入 MENU_STATUS，避免每个菜单项都启动子 shell。
 status_kernel() {
-    if [[ $(uname -r) == *xanmod* ]]; then
-        printf 'on|正在使用 XanMod'
-    elif dpkg-query -W -f='${db:Status-Abbrev}\n' 'linux-xanmod*' 2>/dev/null | grep -q '^ii'; then
-        printf 'warn|已安装 XanMod，重启后生效'
+    local packages=''
+    if [[ $MENU_KERNEL == *xanmod* ]]; then
+        MENU_STATUS='on|正在使用 XanMod'
+        return
+    fi
+    if command -v dpkg-query >/dev/null; then
+        packages=$(menu_probe dpkg-query -W -f='${db:Status-Abbrev}\n' 'linux-xanmod*' 2>/dev/null) || {
+            if (( $? != 1 )); then MENU_STATUS='info|状态待确认'; return; fi
+        }
+    fi
+    if [[ $packages == ii* || $packages == *$'\nii'* ]]; then MENU_STATUS='warn|已安装 XanMod，重启后生效'
+    else MENU_STATUS='off|未安装'; fi
+}
+
+service_status() {
+    local service=$1 version=$2
+    if menu_probe systemctl is-active --quiet "$service" 2>/dev/null; then
+        MENU_STATUS="on|$version 运行中"
+    elif (( $? == 3 )); then
+        MENU_STATUS="warn|$version 未运行"
     else
-        printf 'off|未安装'
+        MENU_STATUS="warn|$version 状态待确认"
     fi
 }
 
 status_singbox() {
     local v
     if command -v sing-box >/dev/null 2>&1; then
-        v=$(sing-box version 2>/dev/null | awk 'NR == 1 { print $NF }')
-        if systemctl is-active --quiet sing-box 2>/dev/null; then
-            printf 'on|%s 运行中' "$v"
-        else
-            printf 'warn|%s 未运行' "$v"
-        fi
+        v=$(menu_probe sing-box version 2>/dev/null) || v=''
+        v=${v%%$'\n'*}; v=${v##* }
+        service_status sing-box "${v:-版本未知}"
     else
-        printf 'off|未安装'
+        MENU_STATUS='off|未安装'
     fi
 }
 
 status_q() {
-    if command -v q >/dev/null 2>&1; then printf 'on|已安装'; else printf 'off|未安装'; fi
+    if command -v q >/dev/null 2>&1; then MENU_STATUS='on|已安装'; else MENU_STATUS='off|未安装'; fi
 }
 
 status_swap() {
-    local mb sw=''
-    mb=$(awk '/^SwapTotal:/ { print int($2 / 1024); exit }' /proc/meminfo 2>/dev/null)
-    if (( ${mb:-0} > 0 )); then
-        sw=$(cat /proc/sys/vm/swappiness 2>/dev/null) || sw=''
-        printf 'on|%s%s' \
-            "$(awk -v m="$mb" 'BEGIN { if (m >= 1024) printf "%.1fG", m / 1024; else printf "%dM", m }')" \
-            "${sw:+ $G_DOT swappiness $sw}"
+    local mb=${MENU_SWAP_MB:-} sw='' size tenth
+    if [[ -z $mb ]]; then MENU_STATUS='info|容量未知'; return; fi
+    if (( mb > 0 )); then
+        read -r sw 2>/dev/null </proc/sys/vm/swappiness || sw=''
+        size="${mb}M"
+        if (( mb >= 1024 )); then
+            tenth=$(( (mb * 10 + 512) / 1024 ))
+            size="$(( tenth/10 )).$(( tenth%10 ))G"
+        fi
+        MENU_STATUS="on|$size${sw:+ $G_DOT swappiness $sw}"
     else
-        printf 'warn|未启用'
+        MENU_STATUS='warn|未启用'
     fi
 }
 
@@ -302,70 +337,84 @@ ssh_config_status() {
 }
 
 status_ssh_login() {
-    local sshd config
-    sshd=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
-    [[ -x $sshd ]] || { printf 'off|未安装 sshd'; return; }
-    config=$("$sshd" -T 2>/dev/null) || { printf 'warn|无法读取配置'; return; }
-    if ! systemctl is-active --quiet ssh.service sshd.service ssh.socket sshd.socket 2>/dev/null; then
-        printf 'warn|未确认服务运行'
+    local sshd=sshd config
+    if ! command -v sshd >/dev/null; then
+        sshd=/usr/sbin/sshd
+        [[ -x $sshd ]] || { MENU_STATUS='off|未安装 sshd'; return; }
+    fi
+    config=$(menu_probe "$sshd" -T 2>/dev/null) || { MENU_STATUS='warn|无法读取配置'; return; }
+    if ! menu_probe systemctl is-active --quiet ssh.service sshd.service ssh.socket sshd.socket 2>/dev/null; then
+        MENU_STATUS='warn|未确认服务运行'
         return
     fi
-    ssh_config_status <<<"$config"
+    MENU_STATUS=$(ssh_config_status <<<"$config")
 }
 
 status_docker() {
-    local v
+    local output v
     if command -v docker >/dev/null 2>&1; then
-        v=$(docker --version 2>/dev/null | awk '{ gsub(",", "", $3); print $3 }')
-        if systemctl is-active --quiet docker 2>/dev/null; then
-            printf 'on|%s 运行中' "$v"
-        else
-            printf 'warn|%s 未运行' "$v"
-        fi
+        output=$(menu_probe docker --version 2>/dev/null) || output=''
+        read -r _ _ v _ <<<"$output"
+        v=${v%,}
+        service_status docker "${v:-版本未知}"
     else
-        printf 'off|未安装'
+        MENU_STATUS='off|未安装'
     fi
 }
 
 status_go() {
+    local output v
     if [[ -x /usr/local/go/bin/go ]]; then
-        printf 'on|%s' "$(GOTOOLCHAIN=local /usr/local/go/bin/go version 2>/dev/null | awk '{ print $3 }')"
+        output=$(GOTOOLCHAIN=local menu_probe /usr/local/go/bin/go version 2>/dev/null) || output=''
+        read -r _ _ v _ <<<"$output"
+        MENU_STATUS="on|${v:-版本未知}"
     else
-        printf 'off|未安装'
+        MENU_STATUS='off|未安装'
     fi
-}
-
-# 当前安装的 logo 文件名（没有则为空）。
-# 手动安装时常用小写的 20-dsh-32，所以大小写都要认
-installed_logo() {
-    local f
-    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
-        [[ -f $f ]] && { printf '%s' "${f##*/}"; return; }
-    done
 }
 
 status_motd() {
-    local logo parts=()
-    logo=$(installed_logo)
-    [[ -n $logo ]] && parts+=("logo $logo")
+    local f parts=()
+    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
+        if [[ -f $f ]]; then parts+=("logo ${f##*/}"); break; fi
+    done
     [[ -f $MOTD_DIR/25-sysinfo ]] && parts+=("系统信息面板")
-    if (( ${#parts[@]} )); then
-        printf 'on|%s' "${parts[*]}"
-    else
-        printf 'off|未安装'
-    fi
+    if (( ${#parts[@]} )); then MENU_STATUS="on|${parts[*]}"
+    else MENU_STATUS='off|未安装'; fi
 }
 
 # -----------------------------------------------------------------------------
 # 主菜单
 # -----------------------------------------------------------------------------
+# 同一轮刷新只读一次内存统计，缺少字段时不沿用上次的读数。
+menu_memory() {
+    local field value unit
+    MENU_MEM_TOTAL=0 MENU_MEM_AVAILABLE=-1 MENU_SWAP_MB=''
+    while read -r field value unit; do
+        [[ $unit == kB && $value =~ ^[0-9]{1,16}$ ]] || continue
+        case $field in
+            MemTotal:) MENU_MEM_TOTAL=$((10#$value)) ;;
+            MemAvailable:) MENU_MEM_AVAILABLE=$((10#$value)) ;;
+            SwapTotal:) MENU_SWAP_MB=$((10#$value / 1024)) ;;
+            *) continue ;;
+        esac
+        if (( MENU_MEM_TOTAL && MENU_MEM_AVAILABLE >= 0 )) && [[ -n $MENU_SWAP_MB ]]; then break; fi
+    done
+    return 0
+}
+
 main_header() {
-    local mt=0 ma=0 dt=0 du=0 up=0 load ut hu ht mem disk mp='?' dp='?' kernel
-    read -r mt ma < <(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { printf "%.0f %.0f\n", t, (a == "" ? -1 : a) }' /proc/meminfo 2>/dev/null)
-    read -r dt du < <(df -Pk / 2>/dev/null | awk 'NR == 2 { printf "%.0f %.0f\n", $2, $3 }')
-    up=$(awk '{ print int($1) }' /proc/uptime 2>/dev/null)
-    load=$(awk '{ print $1 }' /proc/loadavg 2>/dev/null)
-    up=${up:-0}
+    local mt ma dt=0 du=0 up=0 load ut hu ht mem disk mp='?' dp='?' stats
+    menu_memory 2>/dev/null </proc/meminfo || menu_memory </dev/null
+    mt=$MENU_MEM_TOTAL ma=$MENU_MEM_AVAILABLE
+    if stats=$(LC_ALL=C df -k --output=size,used / 2>/dev/null); then
+        read -r dt du <<<"${stats##*$'\n'}"
+        if [[ ! $dt =~ ^[1-9][0-9]{0,15}$ || ! $du =~ ^(0|[1-9][0-9]{0,15})$ ]]; then dt=0; fi
+    fi
+    read -r up _ 2>/dev/null </proc/uptime || up=0
+    up=${up%%.*}
+    [[ $up =~ ^[0-9]{1,12}$ ]] || up=0
+    read -r load _ 2>/dev/null </proc/loadavg || load='?'
     if (( up >= 86400 )); then ut="$(( up / 86400 )) 天 $(( up % 86400 / 3600 )) 小时"
     elif (( up >= 3600 )); then ut="$(( up / 3600 )) 小时 $(( up % 3600 / 60 )) 分"
     else ut="$(( up / 60 )) 分钟"; fi
@@ -373,7 +422,7 @@ main_header() {
     MENU_SOURCE=在线版
     if (( BUNDLED )); then MENU_SOURCE=整合版
     elif [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then MENU_SOURCE=本地版; fi
-    MENU_HOST=$(hostname 2>/dev/null) || MENU_HOST=''
+    IFS= read -r MENU_HOST 2>/dev/null </proc/sys/kernel/hostname || MENU_HOST=$(hostname 2>/dev/null) || MENU_HOST=''
     MENU_OS=$OS_NAME
     if [[ $OS_ID == debian && $OS_NAME =~ ^Debian[[:space:]]GNU/Linux[[:space:]]([0-9]+) ]]; then
         MENU_OS="Debian ${BASH_REMATCH[1]}"
@@ -386,7 +435,6 @@ main_header() {
     if [[ -n $MENU_ALERT ]]; then MENU_ALERT=" $YELLOW$G_WARN $MENU_ALERT$NC"; fi
 
     # 保存数值，缩放只改变排版，不重复探测服务。较高窗口才展开详情。
-    kernel=$(uname -r)
     mem=未知; disk=未知
     if [[ $mp != '?' ]]; then
         human_kb $(( mt-ma )); hu=$HUMAN; human_kb "$mt"; ht=$HUMAN
@@ -397,7 +445,7 @@ main_header() {
         bar "${dp%?}" 8; disk="$BAR $hu/$ht"
     fi
     MENU_HEADER=(" ${DIM}内存$NC  $mem    ${DIM}磁盘$NC  $disk"
-                 " ${DIM}内核$NC $kernel  $ARCH${VIRT:+  $VIRT}    ${DIM}运行$NC $ut"
+                 " ${DIM}内核$NC $MENU_KERNEL  $ARCH${VIRT:+  $VIRT}    ${DIM}运行$NC $ut"
                  " $DIM$(script_source)$NC")
 }
 
@@ -406,19 +454,27 @@ build_main_menu() {
     main_header
     menu_group '系统维护'
     menu_item 1 '系统清理' '' '先扫描空间，再勾选清理项。可预演，确认后才删除。' '' '可先预演，确认后删'
-    menu_item 2 'Swap 管理' "$(status_swap)" '添加、调整或删除 /swapfile，也可设置 swappiness。' '' '调整容量和使用策略'
-    menu_item 3 'XanMod 内核与网络优化' "$(status_kernel)" '选择内核分支并配置 BBR 等网络参数，启用新内核需要重启。' 'XanMod 内核' '切换内核需重启'
+    status_swap
+    menu_item 2 'Swap 管理' "$MENU_STATUS" '添加、调整或删除 /swapfile，也可设置 swappiness。' '' '调整容量和使用策略'
+    status_kernel
+    menu_item 3 'XanMod 内核与网络优化' "$MENU_STATUS" '选择内核分支并配置 BBR 等网络参数，启用新内核需要重启。' 'XanMod 内核' '切换内核需重启'
     menu_item 4 'OpenSSH 安全检查' 'info|只读' '检查 OpenSSH 版本是否受 CVE-2024-6387（regreSSHion）影响。' 'SSH 安全检查' 'CVE-2024-6387'
-    menu_item 5 'SSH 登录方式' "$(status_ssh_login)" '添加公钥、禁用密码或恢复登录方式。修改前请保留当前连接。' '' '保留连接，验证密钥'
+    status_ssh_login
+    menu_item 5 'SSH 登录方式' "$MENU_STATUS" '添加公钥、禁用密码或恢复登录方式。修改前请保留当前连接。' '' '保留连接，验证密钥'
     menu_item 6 '修改主机名' '' '同步更新 /etc/hosts 和 cloud-init 设置，避免重启后还原。' '' '同步 hosts 配置'
     menu_item 7 'TCP 握手安全检查' '' 'CVE-2026-98432  检查内核，可选择升级或临时缓解。' 'TCP 握手检查' 'CVE-2026-98432'
     menu_item 8 'NoisyTCP 安全检查' '' 'CVE-2026-99288  检查内核和网卡，可选择升级或临时缓解。' 'NoisyTCP 检查' 'CVE-2026-99288'
     menu_group '软件与工具'
-    menu_item 9 'sing-box 节点' "$(status_singbox)" '安装或管理服务，配置 AnyTLS、AnyReality 节点并生成导入链接。' '' '管理节点与服务'
-    menu_item 10 'DNS 查询工具 q' "$(status_q)" '添加官方软件源，安装或升级 DNS 查询工具 q。' '' '安装或升级 q'
-    menu_item 11 'Go 语言环境' "$(status_go)" '安装最新或指定版本到 /usr/local/go，校验 SHA-256。' '' '安装最新或指定版本'
-    menu_item 12 'Docker + Compose' "$(status_docker)" '安装、升级或卸载 Docker 和 Compose，卸载时默认保留数据。' '' '卸载默认保留数据'
-    menu_item 13 'SSH 登录面板' "$(status_motd)" '预览或设置登录时显示的标志与系统信息，也可恢复默认内容。' '' '预览、安装或还原'
+    status_singbox
+    menu_item 9 'sing-box 节点' "$MENU_STATUS" '安装或管理服务，配置 AnyTLS、AnyReality 节点并生成导入链接。' '' '管理节点与服务'
+    status_q
+    menu_item 10 'DNS 查询工具 q' "$MENU_STATUS" '添加官方软件源，安装或升级 DNS 查询工具 q。' '' '安装或升级 q'
+    status_go
+    menu_item 11 'Go 语言环境' "$MENU_STATUS" '安装最新或指定版本到 /usr/local/go，校验 SHA-256。' '' '安装最新或指定版本'
+    status_docker
+    menu_item 12 'Docker + Compose' "$MENU_STATUS" '安装、升级或卸载 Docker 和 Compose，卸载时默认保留数据。' '' '卸载默认保留数据'
+    status_motd
+    menu_item 13 'SSH 登录面板' "$MENU_STATUS" '预览或设置登录时显示的标志与系统信息，也可恢复默认内容。' '' '预览、安装或还原'
     menu_group '网络测试' '第三方脚本'
     menu_item 14 'TCP 线路测试' '' '从 ibsgss/TcpQuality 下载脚本，可选择 IPv4、国际线路或全部测试。' '' '下载 TcpQuality'
     menu_item 15 '节点综合测试' 'warn|上传 IP 和结果' 'NodeQuality 将信息发送至 nodequality.com，确认时默认取消。' '' '默认取消'
@@ -503,7 +559,8 @@ do_apt_install() {
 do_go() {
     local ver
     page "安装 Go 语言环境"
-    badge "$(status_go)" 40
+    status_go
+    badge "$MENU_STATUS" 40
     info " 当前：$BADGE"
     info " 安装到 /usr/local/go，PATH 写入 /etc/profile.d/go.sh。"
     printf '\n'
@@ -514,28 +571,130 @@ do_go() {
 }
 
 # ---- 登录面板 motd -----------------------------------------------------------
-# 只处理工具支持的四种文件名，保留自定义面板和备份。
-remove_logos() {
-    local file keep=${1:-}
-    for file in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
-        [[ $file == "$keep" || ( -n $keep && $file -ef $keep ) ]] && continue
-        rm -f -- "$file" || { warn "删除 $file 失败"; return 1; }
-    done
-    return 0
+# 只信任私有目录里的单链接数据文件。菜单入口已检查 root 身份。
+motd_state_ready() {
+    local dir=$MOTD_STATE
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || return 1
+    fi
+    [[ ! -L $MOTD_DIR && ( ! -e $MOTD_DIR || -d $MOTD_DIR ) &&
+        ! -L $dir && -d $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || {
+        warn "面板或记录目录不安全，请检查 $MOTD_DIR 和 $dir"; return 1
+    }
 }
 
-# 先在同一文件系统写完，再替换，避免安装失败时丢失原面板。
-motd_install_file() {
-    local src=$1 dest=$2 tmp
-    mkdir -p -- "$MOTD_DIR" && tmp=$(mktemp "$MOTD_DIR/.linux-tools.XXXXXX") || {
-        warn "无法在 $MOTD_DIR 创建临时文件"; return 1
-    }
-    if ! install -m 0755 -- "$src" "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
-        rm -f -- "$tmp"
-        warn "安装 $dest 失败"
-        return 1
+motd_regular() {
+    [[ ! -L $1 && -f $1 && $(stat -c %h -- "$1") == 1 ]]
+}
+
+motd_record_valid() {
+    motd_regular "$1" && [[ -O $1 && $(stat -c %a -- "$1") == 600 ]]
+}
+
+# 同内容的替换文件也不接管。10-uname 另记停用前的权限。
+motd_signature() {
+    local meta sum
+    motd_regular "$1" && meta=$(stat -c '%d:%i:%u:%g:%a' -- "$1") && sum=$(sha256sum < "$1") || return 1
+    printf '%s %s\n' "${sum%% *}" "$meta"
+}
+
+motd_save() {
+    local tmp
+    tmp=$(mktemp "$MOTD_STATE/.new.XXXXXX") || return 1
+    if ! printf '%s\n' "$2" > "$tmp" || ! motd_record_valid "$tmp" || ! mv -fT -- "$tmp" "$1"; then
+        rm -f -- "$tmp"; return 1
     fi
 }
+
+motd_preserve() {
+    warn "没有可靠记录或文件已更改，已保留 $1，请手动检查。"
+    LT_LOG_RESULT=skipped
+}
+
+# 外层操作共享本次是否有实际变更。保留冲突文件不算执行失败。
+motd_finish() {
+    if (( ! motd_changed )); then
+        [[ $LT_LOG_RESULT == skipped ]] || info ' 没有需要修改的登录信息。'
+        LT_LOG_RESULT=skipped
+    elif [[ $LT_LOG_RESULT == skipped ]]; then
+        LT_LOG_RESULT=partial
+    elif [[ -n $1 ]]; then
+        ok "$1"
+    fi
+}
+
+motd_matches() {
+    motd_record_valid "$1" && printf '%s\n' "$2" | cmp -s -- - "$1"
+}
+
+# 继续处理其他独立文件，任何实际删除失败都优先于跳过。
+motd_remove_files() {
+    local keep=$1 file record sig
+    shift
+    for file in "$@"; do
+        [[ $file == "$keep" || ( -n $keep && ! -L $file && $file -ef $keep ) ]] && continue
+        record=$MOTD_STATE/${file##*/}
+        if [[ -e $file || -L $file ]]; then
+            if ! sig=$(motd_signature "$file") || ! motd_matches "$record" "$sig"; then
+                motd_preserve "$file"
+                continue
+            fi
+            rm -- "$file" || { warn "删除 $file 失败"; return 1; }
+            motd_changed=1
+        elif [[ ! -e $record && ! -L $record ]]; then
+            continue
+        elif ! motd_record_valid "$record"; then
+            motd_preserve "$record"; continue
+        fi
+        rm -- "$record" || { warn "清理 $record 失败"; return 1; }
+    done
+}
+
+remove_logos() {
+    local motd_changed=0
+    LT_LOG_RESULT=''
+    motd_state_ready || return 1
+    motd_remove_files '' "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32} || return 1
+    motd_finish '已删除登录标志'
+}
+
+# 先写记录再发布同一文件系统上的临时文件，发布失败时恢复旧记录。
+motd_install_file() {
+    local src=$1 dest=$2 tmp record=$MOTD_STATE/${2##*/} old='' sig
+    LT_LOG_RESULT=''
+    motd_state_ready && mkdir -p -- "$MOTD_DIR" || return 1
+    if [[ -e $dest || -L $dest ]]; then
+        if ! old=$(motd_signature "$dest") || ! motd_matches "$record" "$old"; then
+            motd_preserve "$dest"; return 0
+        fi
+    elif [[ -e $record || -L $record ]] && ! motd_record_valid "$record"; then
+        motd_preserve "$record"; return 0
+    fi
+    tmp=$(mktemp "$MOTD_DIR/.linux-tools.XXXXXX") || return 1
+    if install -m 0755 -- "$src" "$tmp" && sig=$(motd_signature "$tmp") && motd_save "$record" "$sig"; then
+        if [[ -n $old ]]; then
+            if [[ $(motd_signature "$dest") == "$old" ]] && mv -fT -- "$tmp" "$dest"; then return 0; fi
+            motd_save "$record" "$old" || warn "恢复记录失败，请检查 $record"
+        else
+            if mv -nT -- "$tmp" "$dest" && [[ ! -e $tmp ]]; then return 0; fi
+            rm -f -- "$record" || warn "清理记录失败，请检查 $record"
+        fi
+    fi
+    rm -f -- "$tmp"
+    warn "安装 $dest 失败"
+    return 1
+}
+
+motd_replace_logo() {
+    local motd_changed=1
+    motd_install_file "$1" "$2" || return 1
+    [[ $LT_LOG_RESULT != skipped ]] || return 0
+    ok "已安装 $2"
+    motd_remove_files "$2" "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32} || return 1
+    motd_finish ''
+}
+
+motd_cancel() { LT_LOG_RESULT=cancelled; }
 
 motd_install_logo() {
     local logos=(20-DSH 20-DSH-32 20-DSH-mono 20-DSH-mono-32) f src
@@ -553,8 +712,10 @@ motd_install_logo() {
         [1-4]) f=${logos[MENU_CHOICE - 1]} ;;
         5)
             page "登录面板 $G_ARROW logo"
-            ask_yn '删除已安装的登录标志吗？系统信息面板会保留。' n || return 0
-            remove_logos && ok "已删除登录标志"
+            ask_yn '删除本工具安装且未改动的登录标志吗？系统信息面板会保留。' n || {
+                lt_run motd.remove-logo motd_cancel; return
+            }
+            lt_run motd.remove-logo remove_logos
             pause; return ;;
         *) return ;;
     esac
@@ -566,8 +727,10 @@ motd_install_logo() {
     sh "$src"
     printf '\n'
     if ask_yn "安装这个 logo 吗？" y; then
-        motd_install_file "$src" "$MOTD_DIR/$f" && remove_logos "$MOTD_DIR/$f" && ok "已安装 $MOTD_DIR/$f"
+        lt_run motd.install-logo motd_replace_logo "$src" "$MOTD_DIR/$f"
         pause
+    else
+        lt_run motd.install-logo motd_cancel
     fi
 }
 
@@ -575,17 +738,57 @@ motd_install_sysinfo() {
     local src
     src=$(fetch_script update-motd/25-sysinfo) || return
     motd_install_file "$src" "$MOTD_DIR/25-sysinfo" || return 1
+    [[ $LT_LOG_RESULT != skipped ]] || return 0
     ok "已安装 $MOTD_DIR/25-sysinfo"
     if ! command -v last >/dev/null 2>&1; then
         warn "没有 last 命令，面板里的登录记录会显示为空。Debian 13 可执行：apt install wtmpdb libpam-wtmpdb"
     fi
 }
 
+# 只撤销本工具清除的执行位。权限来自校验过的八进制字段，不执行记录内容。
+motd_uname() {
+    local file=$MOTD_DIR/10-uname record=$MOTD_STATE/10-uname sig mode original disabled
+    if [[ ! -e $file && ! -L $file && ! -e $record && ! -L $record ]]; then return 0; fi
+    sig=$(motd_signature "$file") || { motd_preserve "$file"; return 0; }
+    mode=${sig##*:}
+    if [[ -e $record || -L $record ]]; then
+        if ! motd_record_valid "$record" || ! read -r original _ < "$record" ||
+            [[ ! $original =~ ^[0-7]{1,3}$ ]] || (( !(8#$original & 0111) )); then
+            motd_preserve "$file"; return 0
+        fi
+        printf -v disabled '%o' "$((8#$original & 0666))"
+        if [[ $mode != "$disabled" ]] || ! motd_matches "$record" "$original $sig"; then
+            motd_preserve "$file"; return 0
+        fi
+        [[ $1 == restore ]] || return 0
+        chmod "$original" -- "$file" || { warn '恢复 10-uname 失败'; return 1; }
+        motd_changed=1
+        rm -- "$record" || { warn "请检查残留记录 $record"; return 1; }
+    elif [[ $1 == hide ]]; then
+        [[ $mode =~ ^[0-7]{1,3}$ ]] || { motd_preserve "$file"; return 0; }
+        (( 8#$mode & 0111 )) || return 0
+        printf -v disabled '%o' "$((8#$mode & 0666))"
+        motd_save "$record" "$mode ${sig%:*}:$disabled" || { warn '记录 10-uname 权限失败'; return 1; }
+        if ! chmod "$disabled" -- "$file"; then
+            rm -f -- "$record"
+            warn '停用 10-uname 失败'; return 1
+        fi
+        motd_changed=1
+        ok "已停用 $file"
+    else
+        info " 没有停用记录，已保留 $file 的权限。"
+    fi
+}
+
 # Debian 默认会在登录时打印 uname 一行（10-uname）和 /etc/motd 里的免责声明
 motd_hide_default() {
-    local done=0 tmp
-    if [[ -L $MOTD_FILE || -L $MOTD_BACKUP ]]; then
-        warn "登录信息或备份为符号链接，请手动处理。"; return 1
+    local tmp motd_changed=0
+    LT_LOG_RESULT=''
+    motd_state_ready || return 1
+    if [[ -L $MOTD_FILE || -L $MOTD_BACKUP ]] ||
+        { [[ -e $MOTD_FILE ]] && ! motd_regular "$MOTD_FILE"; } ||
+        { [[ -e $MOTD_BACKUP ]] && ! motd_regular "$MOTD_BACKUP"; }; then
+        warn "登录信息或备份不是独立普通文件，请手动处理。"; return 1
     fi
     if [[ -s $MOTD_FILE ]]; then
         [[ -f $MOTD_FILE ]] || { warn "$MOTD_FILE 不是普通文件"; return 1; }
@@ -602,14 +805,10 @@ motd_hide_default() {
         fi
         : > "$MOTD_FILE" || { warn "清空 $MOTD_FILE 失败"; return 1; }
         ok "已清空 $MOTD_FILE（原内容备份在 $MOTD_BACKUP）"
-        done=1
+        motd_changed=1
     fi
-    if [[ -f $MOTD_DIR/10-uname && -x $MOTD_DIR/10-uname ]]; then
-        chmod -x "$MOTD_DIR/10-uname" || { warn "停用 10-uname 失败"; return 1; }
-        ok "已停用 $MOTD_DIR/10-uname"
-        done=1
-    fi
-    (( done )) || info " 默认内容已经是隐藏状态，不需要修改。"
+    motd_uname hide || return 1
+    motd_finish ''
 }
 
 motd_preview() {
@@ -622,25 +821,30 @@ motd_preview() {
 }
 
 motd_uninstall() {
-    ask_yn "删除本工具安装的 logo 和系统信息面板，并恢复 Debian 默认内容？" n || return
+    local motd_changed=0
+    LT_LOG_RESULT=''
+    ask_yn "删除本工具安装的 logo 和系统信息面板，并恢复 Debian 默认内容？" n || { LT_LOG_RESULT=cancelled; return 1; }
+    motd_state_ready || return 1
     if [[ -e $MOTD_BACKUP || -L $MOTD_BACKUP ]]; then
-        if [[ ! -f $MOTD_BACKUP || -L $MOTD_BACKUP || -L $MOTD_FILE || -s $MOTD_FILE ]]; then
+        if ! motd_regular "$MOTD_BACKUP" || [[ -L $MOTD_FILE || -s $MOTD_FILE ]] ||
+            { [[ -e $MOTD_FILE ]] && ! motd_regular "$MOTD_FILE"; }; then
             warn "备份异常或登录信息已更改，请手动检查 $MOTD_FILE 和 $MOTD_BACKUP，已取消卸载。"
             return 1
         fi
         mv -fT -- "$MOTD_BACKUP" "$MOTD_FILE" || { warn "恢复登录信息失败"; return 1; }
+        motd_changed=1
     fi
-    remove_logos || return 1
-    rm -f -- "$MOTD_DIR/25-sysinfo" || return 1
-    if [[ -f $MOTD_DIR/10-uname ]]; then chmod +x "$MOTD_DIR/10-uname" || return 1; fi
-    ok "已卸载登录面板"
+    motd_uname restore || return 1
+    motd_remove_files '' "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32} "$MOTD_DIR/25-sysinfo" || return 1
+    motd_finish '已卸载登录面板'
 }
 
 do_motd() {
     local last=1
     while true; do
         menu_reset
-        badge "$(status_motd)" $(( UI_W - 8 ))
+        status_motd
+        badge "$MENU_STATUS" $(( UI_W - 8 ))
         MENU_HEADER=(" ${DIM}当前$NC  $BADGE" " ${DIM}目录$NC  $MOTD_DIR")
         menu_item 1 '更换登录标志' 'info|4 种样式' '选择彩色或单色标志，可预览后再安装。' '' '可先预览'
         menu_item 2 '安装系统信息面板' '' '显示负载、内存、磁盘、连接、流量和最近登录。' '安装信息面板' '显示资源和登录信息'
@@ -653,10 +857,10 @@ do_motd() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) motd_install_logo ;;
-            2) page "登录面板 $G_ARROW 系统信息面板"; motd_install_sysinfo; pause ;;
-            3) page "登录面板 $G_ARROW 隐藏默认内容"; motd_hide_default; pause ;;
+            2) page "登录面板 $G_ARROW 系统信息面板"; lt_run motd.sysinfo motd_install_sysinfo; pause ;;
+            3) page "登录面板 $G_ARROW 隐藏默认内容"; lt_run motd.hide motd_hide_default; pause ;;
             4) page "登录面板 $G_ARROW 预览"; motd_preview; pause ;;
-            5) page "登录面板 $G_ARROW 卸载"; motd_uninstall; pause ;;
+            5) page "登录面板 $G_ARROW 卸载"; lt_run motd.uninstall motd_uninstall; pause ;;
             *) return ;;
         esac
     done
@@ -737,9 +941,11 @@ do_tcpquality() {
     menu_item 4 '全部测试' 'info|耗时较长' '运行所有测试，参数 --all。' '' '参数 --all'
     menu_item 5 '在本机运行' 'warn|可能安装依赖' '跳过临时系统，直接在本机测试，参数 --no-rootfs。' '' '直接在本机测试'
     preset_menu "$crumb" "常用参数：-v4、--intl、--all、--no-rootfs、--help（查看全部）" || return 0
-    path=$(fetch_remote runTcpQuality.sh "$TCPQUALITY_URL") || { pause; return; }
+    lt_log_begin network.tcpquality
+    path=$(fetch_remote runTcpQuality.sh "$TCPQUALITY_URL") || { lt_log_finish "$?"; pause; return; }
     run_remote "$path" "${ARGS[@]}"
     rc=$?
+    lt_log_finish "$rc"
     case $rc in
         0)   ok "TcpQuality 执行完毕" ;;
         130) warn "已中断（Ctrl-C）" ;;
@@ -765,10 +971,13 @@ do_nodequality() {
         pause; return
     fi
     ask_yn "允许将本机 IP 和测试结果上传到 nodequality.com 吗？" n || return 0
-    path=$(fetch_remote NodeQuality.sh "$NODEQUALITY_URL") || { pause; return; }
+    lt_log_begin network.nodequality
+    path=$(fetch_remote NodeQuality.sh "$NODEQUALITY_URL") || { lt_log_finish "$?"; pause; return; }
     # -d：工作目录放在 /root，而不是打开菜单时所在的目录
     run_remote "$path" -d /root "${ARGS[@]}"
     rc=$?
+    LT_LOG_RESULT=finished
+    lt_log_finish "$rc"
     # NodeQuality 的清理函数最后写死了 exit 1，成功也返回 1，不能按退出码判断
     info " NodeQuality 已结束，退出码 $rc。请查看上方输出确认是否生成结果链接。"
     if compgen -G '/root/.nodequality*' >/dev/null; then
@@ -789,9 +998,11 @@ do_regioncheck() {
     menu_item 3 '只测 IPv6' '' '只通过 IPv6 检查服务，参数 -M 6。' '' '参数 -M 6'
     menu_item 4 '英文输出' '' '以英文显示结果，参数 -E。' '' '参数 -E'
     preset_menu "$crumb" "常用参数：-M 4、-M 6、-E（英文）、-I <网卡>、-P <代理地址>" || return 0
-    path=$(fetch_remote RegionRestrictionCheck.sh "$REGIONCHECK_URL") || { pause; return; }
+    lt_log_begin network.regioncheck
+    path=$(fetch_remote RegionRestrictionCheck.sh "$REGIONCHECK_URL") || { lt_log_finish "$?"; pause; return; }
     run_remote "$path" "${ARGS[@]}"
     rc=$?
+    lt_log_finish "$rc"
     case $rc in
         0)   ok "流媒体解锁检测执行完毕" ;;
         130) warn "已中断（Ctrl-C）" ;;
@@ -852,8 +1063,8 @@ main() {
     fi
     trap cleanup EXIT
     detect_system
+    build_main_menu
     while true; do
-        build_main_menu
         if (( preview )); then
             MENU_PREVIEW=1
             if (( ! HAVE_TTY )); then menu_plain '' 0; return; fi
@@ -862,6 +1073,7 @@ main() {
         if (( MENU_REFRESH )); then
             (( TUI )) && last=$MENU_CHOICE
             detect_system
+            build_main_menu
             continue
         fi
         last=$MENU_CHOICE
@@ -876,9 +1088,14 @@ main() {
         fi
         # 每个功能独立运行，中途按 Ctrl-C 只结束当前功能。
         trap ':' INT
-        ( trap 'printf "\033[?25h\n"; exit 130' INT; run_feature "$MENU_CHOICE" )
+        (
+            trap 'printf "\033[?25h\n"; exit 130' INT
+            trap 'lt_log_finish "$?"' EXIT
+            run_feature "$MENU_CHOICE"
+        )
         (( $? == 130 )) && stty sane </dev/tty 2>/dev/null
         trap 'printf "\n"; exit 130' INT
+        build_main_menu
     done
 }
 
@@ -893,7 +1110,7 @@ run_feature() {
         7)  run_own_menu "内核漏洞 CVE-2026-98432" "$CVE_98432_SH" ;;
         8)  run_own_menu "内核漏洞 CVE-2026-99288" "$CVE_99288_SH" ;;
         9)  run_own_menu "sing-box 节点" "$SINGBOX" ;;
-        10) do_apt_install "q" "$Q_SH" "$(status_q)" ;;
+        10) status_q; do_apt_install "q" "$Q_SH" "$MENU_STATUS" ;;
         11) do_go ;;
         12) run_own_menu "Docker + Compose" "$DOCKER_SH" ;;
         13) do_motd ;;

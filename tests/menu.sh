@@ -5,7 +5,8 @@ cd -- "$(dirname -- "$0")/.."
 work=$(mktemp -d "$PWD/.menu-test.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'printf "失败，菜单测试第 %s 行\n" "$LINENO" >&2' ERR
-source <(sed -n '/^payload_fn() /,/^# 子脚本输出前后的分隔线/p; /^remove_logos() /,/^do_motd() /{ /^do_motd() /!p; }' menu.sh)
+source <(sed -n '/^payload_fn() /,/^# 子脚本输出前后的分隔线/p' menu.sh)
+source <(sed -n '/^motd_state_ready() /,/^do_motd() /{ /^do_motd() /!p; }' menu.sh)
 warn() { :; }
 info() { :; }
 ok() { :; }
@@ -73,7 +74,29 @@ require_failure fetch_script Debian/missing.sh
 printf '整合版逐文件比对通过，共 %d 个\n' "$count"
 
 MOTD_DIR="$work/motd.d" MOTD_FILE="$work/motd" MOTD_BACKUP="$work/motd.bak"
+source lib/log.sh
+MOTD_STATE="$work/state" LT_LOG_DIR="$work/log"
+lt_log_write() { logged=$2:$3; }
+check_motd() {
+    local expected=$1 logged='' rc=0
+    shift
+    lt_run motd.test "$@" || rc=$?
+    [[ $logged == "$expected:$rc" ]]
+    case $expected in
+        failed|cancelled) [[ $rc == 1 ]] ;;
+        *) [[ $rc == 0 ]] ;;
+    esac
+}
 mkdir -p "$MOTD_DIR"
+# Git Bash 的 NTFS 不保存 Unix 权限。只模拟私有记录的模式，Linux 直接检查实际权限。
+if [[ $OSTYPE == msys* ]]; then
+    mkdir "$MOTD_STATE"
+    stat() {
+        if [[ $2 == %a && $4 == "$MOTD_STATE" ]]; then printf '700\n'
+        elif [[ $2 == %a && $4 == "$MOTD_STATE/"* ]]; then printf '600\n'
+        else command stat "$@"; fi
+    }
+fi
 printf original > "$MOTD_FILE"
 ( cp() { return 1; }; require_failure motd_hide_default )
 [[ $(cat "$MOTD_FILE") == original && ! -e $MOTD_BACKUP ]]
@@ -85,21 +108,101 @@ require_failure motd_uninstall
 [[ $(cat "$MOTD_FILE") == custom && $(cat "$MOTD_BACKUP") == original ]]
 : > "$MOTD_FILE"
 printf keep > "$MOTD_DIR/20-DSH-custom"
-printf logo > "$MOTD_DIR/20-DSH"
-( install() { return 1; }; require_failure motd_install_file "$work/test" "$MOTD_DIR/20-DSH" )
-[[ $(cat "$MOTD_DIR/20-DSH") == logo ]]
-motd_install_file "$work/test" "$MOTD_DIR/20-DSH-mono"
-remove_logos "$MOTD_DIR/20-DSH-mono"
-[[ -s $MOTD_DIR/20-DSH-mono && ! -e $MOTD_DIR/20-DSH ]]
+logo=$MOTD_DIR/20-DSH mono=$MOTD_DIR/20-DSH-mono panel=$MOTD_DIR/25-sysinfo kernel=$MOTD_DIR/10-uname
+printf logo > "$work/logo"
+motd_install_file "$work/logo" "$logo"
+( install() { return 1; }; require_failure motd_install_file "$work/test" "$logo" )
+( mv() { [[ ${!#} != "$logo" ]] && command mv "$@"; }; require_failure motd_install_file "$work/test" "$logo" )
+[[ $(cat "$logo") == logo ]]
+motd_replace_logo "$work/test" "$mono"
+[[ -s $mono && ! -e $logo && ! -e $MOTD_STATE/20-DSH ]]
+motd_install_file "$work/test" "$panel"
+motd_install_file "$work/test" "$panel"
+( ask_yn() { return 1; }; check_motd cancelled motd_uninstall; [[ -s $panel ]] )
+( rm() { [[ ${!#} != "$panel" ]] && command rm "$@"; }; check_motd failed motd_uninstall; [[ -f $panel && -f $MOTD_STATE/25-sysinfo ]] )
+check_motd success motd_uninstall
+( ok() { exit 1; }; check_motd skipped motd_uninstall; check_motd skipped remove_logos )
+[[ $(cat "$MOTD_FILE") == original && ! -e $MOTD_BACKUP && -f $MOTD_DIR/20-DSH-custom && ! -e $mono && ! -e $panel ]]
+
+# 同名旧文件即使内容相同也不能认领。更换、单独移除及卸载都保留。
+printf logo > "$logo"
+printf custom > "$panel"
+check_motd skipped motd_replace_logo "$work/logo" "$logo"
+check_motd skipped motd_install_file "$work/test" "$panel"
+check_motd partial motd_replace_logo "$work/test" "$mono"
+[[ -s $mono && -s $logo ]]
+check_motd partial remove_logos
+check_motd skipped motd_uninstall
+[[ ! -e $mono && $(cat "$logo") == logo && $(cat "$panel") == custom ]]
+rm -- "$logo" "$panel"
+LT_LOG_RESULT=''
+( motd_save() { return 1; }; require_failure motd_install_file "$work/test" "$panel"; [[ ! -e $panel ]] )
+motd_install_file "$work/test" "$panel"
+motd_install_file "$work/test" "$logo"
+printf edited > "$logo"
+printf edited > "$panel"
+check_motd skipped motd_replace_logo "$work/test" "$logo"
+check_motd skipped motd_install_file "$work/test" "$panel"
+check_motd skipped motd_uninstall
+motd_install_file "$work/test" "$mono"
+check_motd partial motd_uninstall
+[[ ! -e $mono ]]
+[[ $(cat "$logo") == edited && $(cat "$panel") == edited ]]
+rm -- "$logo" "$panel"
 motd_uninstall
-[[ $(cat "$MOTD_FILE") == original && ! -e $MOTD_BACKUP && -f $MOTD_DIR/20-DSH-custom && ! -e $MOTD_DIR/20-DSH-mono ]]
+
+# 记录只作数据比较，损坏的记录不能授权删除或执行命令。
+motd_install_file "$work/test" "$panel"
+printf 'touch "%s"\n' "$work/executed" > "$MOTD_STATE/25-sysinfo"
+check_motd skipped motd_uninstall
+[[ ! -e $work/executed && -s $panel ]]
+rm -- "$panel" "$MOTD_STATE/25-sysinfo"
+
+if [[ $OSTYPE == linux* ]]; then
+    [[ $(stat -c %a "$MOTD_STATE") == 700 ]]
+    printf uname > "$kernel"
+    chmod 640 "$kernel"
+    motd_hide_default
+    motd_uninstall
+    [[ ! -e $MOTD_STATE/10-uname && $(stat -c %a "$kernel") == 640 ]]
+    chmod 751 "$kernel"
+    ( chmod() { return 1; }; require_failure motd_hide_default; [[ ! -e $MOTD_STATE/10-uname ]] )
+    motd_hide_default
+    motd_hide_default
+    [[ $(stat -c %a "$kernel") == 640 && $(stat -c %a "$MOTD_STATE/10-uname") == 600 ]]
+    ( chmod() { return 1; }; require_failure motd_uninstall; [[ -f $MOTD_STATE/10-uname ]] )
+    motd_uninstall
+    [[ $(stat -c %a "$kernel") == 751 && ! -e $MOTD_STATE/10-uname ]]
+    motd_hide_default
+    chmod 600 "$kernel"
+    check_motd partial motd_uninstall
+    [[ $(stat -c %a "$kernel") == 600 ]]
+    chmod 640 "$kernel"
+    printf edited > "$kernel"
+    motd_install_file "$work/test" "$panel"
+    chmod 700 "$panel"
+    ln -s "$work/test" "$logo"
+    check_motd skipped motd_install_file "$work/test" "$logo"
+    check_motd skipped motd_uninstall
+    [[ -L $logo && -s $work/test && $(stat -c %a "$panel") == 700 && $(stat -c %a "$kernel") == 640 ]]
+    chmod 755 "$panel"
+    ln "$panel" "$work/link"
+    check_motd skipped motd_uninstall
+    [[ $panel -ef $work/link ]]
+    rm -- "$work/link"
+    chmod 755 "$MOTD_STATE"
+    require_failure motd_uninstall
+    [[ -f $panel ]]
+else
+    printf '跳过 Linux 文件权限和链接检查\n'
+fi
 
 (
     source <(sed -n '/^ask_value() /,/^}/p; /^do_go() /,/^}/p' menu.sh)
     GOLANG=Debian/golong.sh RED='' YELLOW='' BADGE=''
     page() { :; }
     badge() { :; }
-    status_go() { :; }
+    status_go() { MENU_STATUS='off|未安装'; }
     pause() { :; }
     read_tty() { IFS= read -r READ_LINE; }
     run_script() { [[ $1 == "GO_VERSION=$expected" && $2 == "$GOLANG" ]]; }

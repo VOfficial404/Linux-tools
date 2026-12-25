@@ -39,6 +39,7 @@ ASSUME_YES=0
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # @include lib/menu.sh
 
@@ -113,7 +114,7 @@ install_docker() {
     [[ -z $ctr && -f /proc/user_beancounters ]] && ctr=openvz
     if [[ -n $ctr ]]; then
         warn "当前在容器（$ctr）里。LXC 需要在宿主机上开启 nesting 才能运行 Docker，OpenVZ 通常无法运行。"
-        ask_yn "仍要继续吗？" n || return 1
+        ask_yn "仍要继续吗？" n || { LT_LOG_RESULT=cancelled; return 1; }
     fi
 
     # ---- 冲突的软件包 -------------------------------------------------------
@@ -123,7 +124,7 @@ install_docker() {
     if (( ${#conflicts[@]} )); then
         warn "以下软件包与 Docker 官方版冲突，需要先卸载：${conflicts[*]}"
         info " /var/lib/docker 里的镜像、容器和数据卷会保留，但用旧版跑着的容器会停止。"
-        ask_yn "卸载这些软件包并继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+        ask_yn "卸载这些软件包并继续吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
     fi
 
     # ---- 依赖 ---------------------------------------------------------------
@@ -259,10 +260,10 @@ uninstall_docker() {
     removal_units docker.socket docker.service || return 1
     if (( ! ${#installed[@]} )); then
         check_leftovers docker dockerd || return 1
-        ask_yn "未检测到 Docker 软件包，逐项检查上次保留的文件吗？" n || return 0
+        ask_yn "未检测到 Docker 软件包，逐项检查上次保留的文件吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
         leftovers=1
     else
-        ask_yn "卸载 Docker 和 Docker Compose 吗？" n || return 0
+        ask_yn "卸载 Docker 和 Docker Compose 吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
     fi
     for unit in "${units[@]}"; do
         if [[ $unit == docker.service ]]; then
@@ -272,7 +273,7 @@ uninstall_docker() {
                     running=$(docker ps -q) || { warn "查询运行中的容器失败"; return 1; }
                     if [[ -n $running ]]; then
                         warn "当前有容器在运行，卸载会把它们停掉。"
-                        ask_yn "仍要继续吗？" n || return 0
+                        ask_yn "仍要继续吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
                     fi ;;
                 inactive|failed) ;;
                 *) warn "Docker 状态不稳定，请稍后重试"; return 1 ;;
@@ -288,19 +289,24 @@ uninstall_docker() {
         fi
     fi
     if (( ! leftovers )); then stop_and_remove "${candidates[@]}" || return 1; fi
+    local cleaned=0
     if (( remove_shim )) && { (( ! leftovers )) || ask_yn "删除工具创建的 Compose 兼容命令吗？" n; }; then
         rm -f -- "$COMPOSE_SHIM" || return 1
+        cleaned=1
     fi
     info " 保留可能共用的 containerd 服务、软件包和数据。"
     if ask_yn "永久删除 /var/lib/docker 下的镜像、容器和数据卷吗？" n; then
         rm -rf -- /var/lib/docker || return 1
+        cleaned=1
         ok "已删除 /var/lib/docker"
     fi
     if ask_yn "删除 Docker 的配置（/etc/docker）和 apt 软件源吗？" n; then
         rm -rf -- /etc/docker || return 1
         rm -f -- "$SOURCE_LIST" "$KEYRING" || return 1
+        cleaned=1
     fi
-    if (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
+    if (( leftovers && ! cleaned )); then LT_LOG_RESULT=cancelled; info " 已保留全部残留文件。"
+    elif (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
 }
 
 # -----------------------------------------------------------------------------
@@ -352,7 +358,7 @@ interactive_install() {
         *) return 2 ;;
     esac
     page "$crumb"
-    install_docker
+    lt_run docker.install install_docker
 }
 
 menu() {
@@ -373,7 +379,7 @@ menu() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) interactive_install; [[ $? == 2 ]] && continue ;;
-            2) page "Docker $G_ARROW 卸载与残留检查"; uninstall_docker ;;
+            2) page "Docker $G_ARROW 卸载与残留检查"; lt_run docker.uninstall uninstall_docker ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -382,11 +388,12 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --install)   action=install ;;
         --uninstall) action=uninstall ;;
         -h|--help)   usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
@@ -395,14 +402,15 @@ main() {
     case $action in
         install)
             ASSUME_YES=1
-            install_docker ;;
+            lt_run docker.install install_docker ;;
         uninstall)
             (( HAVE_TTY )) || die "卸载需要交互式终端确认。"
-            uninstall_docker ;;
+            lt_run docker.uninstall uninstall_docker ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。非交互安装请加 --install。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

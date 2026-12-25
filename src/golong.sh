@@ -18,7 +18,9 @@ GO_VERSION="${GO_VERSION:-}"
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
+(( $# <= 1 )) || die '不接受附加参数，请使用 --help 查看用法。'
 case ${1:-} in
   -h|--help) printf '用法：sudo bash Debian/golong.sh\n可设置 GO_VERSION=1.23.4 指定版本，默认使用最新稳定版。\n'; exit 0 ;;
 esac
@@ -43,6 +45,8 @@ ensure_go_profile() {
   rm -f -- "$tmp"
 }
 
+lt_log_begin go.install
+trap 'lt_log_finish "$?"' EXIT
 page "安装 Go 语言"
 
 for cmd in curl tar sha256sum; do
@@ -73,6 +77,8 @@ GO_BIN="$INSTALL_DIR/go/bin/go"
 if [ -x "$GO_BIN" ]; then
   current=$("$GO_BIN" version | awk '{print $3}')
   if [ "$current" = "go$GO_VERSION" ]; then
+    # PATH 文件缺失时仍需补建，只有配置也已就绪才记作跳过。
+    if [[ -s $PROFILE_SNIPPET ]]; then LT_LOG_RESULT=skipped; fi
     ensure_go_profile
     ok "已经是 $current，无需安装。"
     exit 0
@@ -80,7 +86,7 @@ if [ -x "$GO_BIN" ]; then
   kv 已安装 "$current"; info "$KV"
   kv 目标版本 "go$GO_VERSION"; info "$KV"
   printf '\n'
-  ask_yn "是否替换为 go$GO_VERSION？" n || { info " 保留现有安装，没有做任何修改。"; exit 0; }
+  ask_yn "是否替换为 go$GO_VERSION？" n || { LT_LOG_RESULT=cancelled; info " 保留现有安装，没有做任何修改。"; exit 0; }
 fi
 
 temp_dir=$(mktemp -d "$INSTALL_DIR/.go-install.XXXXXXXX")
@@ -91,7 +97,7 @@ cleanup_go() {
     rm -rf -- "$temp_dir"
   fi
 }
-trap cleanup_go EXIT
+trap 'lt_log_finish "$?"; cleanup_go' EXIT
 
 package="go$GO_VERSION.$ARCH.tar.gz"
 url="https://dl.google.com/go/$package"

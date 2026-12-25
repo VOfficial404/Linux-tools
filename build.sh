@@ -10,7 +10,7 @@ delim='__LT_PAYLOAD_END__'
 scripts=(Debian/{clear,cve-2026-98432,cve-2026-99288,docker,golong,hostname,q,singbox,ssh-keyonly,swap,xanmod-kernel}.sh ssh-check.sh)
 motd=(update-motd/{20-DSH,20-DSH-32,20-DSH-mono,20-DSH-mono-32,25-sysinfo})
 files=("${scripts[@]}" "${motd[@]}")
-libs=(lib/{ui,input,menu,swap,kernel,service}.sh)
+libs=(lib/{ui,input,log,menu,swap,kernel,service}.sh)
 outputs=(menu.sh "${scripts[@]}" linux-tools.sh)
 
 check_source() {
@@ -40,6 +40,7 @@ cp -- "${motd[@]}" "$stage/update-motd/"
 # 依赖列表还规定内联顺序。模板缺少整条引用也要报错，不能发布半成品。
 render() {
     local f=$1 src="src/${1##*/}" required='lib/ui.sh lib/input.sh'
+    if [[ $f != ssh-check.sh ]]; then required+=' lib/log.sh'; fi
     case $f in
         Debian/golong.sh|Debian/hostname.sh|Debian/q.sh|ssh-check.sh) ;;
         *) required+=' lib/menu.sh' ;;

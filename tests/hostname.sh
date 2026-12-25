@@ -11,6 +11,8 @@ CLOUD_CFG_DIR="$sandbox/cloud/cloud.cfg.d"
 CLOUD_KEEP="$CLOUD_CFG_DIR/99-linux-tools-hostname.cfg"
 BOLD='' DIM='' NC='' KV='' fault=''
 shopt -s nullglob
+source lib/log.sh
+lt_log_write() { :; }
 
 for fn in valid_hostname update_hosts keep_with_cloud_init main; do
     code=$(awk -v name="$fn" 'index($0, name "() {") == 1 {show=1} show {print} show && /^}/ {exit}' Debian/hostname.sh)

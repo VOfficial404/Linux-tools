@@ -17,7 +17,9 @@ REPO_ENTRY="deb [signed-by=$GPG_KEY_PATH] https://repo.natesales.net/apt * *"
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
+(( $# <= 1 )) || die '不接受附加参数，请使用 --help 查看用法。'
 case ${1:-} in
   -h|--help) printf '用法：sudo bash Debian/q.sh\n添加官方软件源，安装或升级 q（DNS 查询工具）。\n'; exit 0 ;;
 esac
@@ -54,11 +56,8 @@ create_keyring_dir() {
 # 导入 GPG 密钥
 import_gpg_key() {
   step "下载并验证 GPG 密钥 ..."
-  # 全局变量 + EXIT trap：任何一步失败退出时都能删掉临时文件
+  # 由 main 的 EXIT 处理器统一清理临时文件并记录退出码。
   temp_key=$(mktemp)
-  temp_ring=''
-  temp_list=''
-  trap 'rm -f -- "$temp_key" "$temp_ring" "$temp_list"' EXIT
 
   # 下载密钥并验证状态码
   if ! curl -fsSL "$GPG_KEY_URL" -o "$temp_key"; then
@@ -112,6 +111,9 @@ install_package() {
 # 主流程
 main() {
   check_root
+  temp_key='' temp_ring='' temp_list=''
+  lt_log_begin q.install
+  trap 'lt_log_finish "$?"; rm -f -- "$temp_key" "$temp_ring" "$temp_list"' EXIT
   page "安装 q（DNS 查询工具）"
   check_deps
   create_keyring_dir

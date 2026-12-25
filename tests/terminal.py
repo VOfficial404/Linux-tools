@@ -77,6 +77,8 @@ def exercise(script, mode):
             assert "nodequality.com" in receive(fd, prompt, "查看说明")
             os.write(fd, b"17\n")
             assert "编号无效" in receive(fd, prompt, "旧编号")
+            os.write(fd, b"12345678901239\n")
+            assert "编号无效" in receive(fd, prompt, "超长编号")
             os.write(fd, b"q\n")
         else:
             lines = screen(fd, 24, 80, "▸  1 系统清理")
@@ -103,6 +105,10 @@ def exercise(script, mode):
             screen(fd, 24, 80, "编号 1", b"1")
             screen(fd, 24, 80, "编号 17", b"7")
             screen(fd, 24, 80, "编号无效", b"?")
+            screen(fd, 24, 80, "编号无效", b"\r")
+            for pos, digit in enumerate(b"123456789012315", 1):
+                screen(fd, 24, 80, "编号" if pos <= 12 else "编号过长", bytes([digit]))
+            screen(fd, 24, 80, "编号无效", b"\r")
             screen(fd, 24, 80, "编号无效", b"\r")
             os.write(fd, b"q")
         receive(fd, "再见。".encode(), "退出")

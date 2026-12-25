@@ -52,9 +52,14 @@ removal_case() (
         removed=1
     }
     rm() { printf 'rm %s\n' "$*" >> "$log"; [[ $scenario != delete && $scenario != shim ]]; }
-    local rc=0 output
+    local rc=0 output LT_LOG_RESULT=''
     PATH=/dev/null
     "$action" || rc=$?
+    if [[ $scenario == leftover_cancel || $scenario == leftover_keep ]]; then
+        [[ $LT_LOG_RESULT == cancelled ]] || fail '拒绝残留清理未记录取消'
+    else
+        [[ -z $LT_LOG_RESULT ]] || fail '真实卸载或失败被记录为取消'
+    fi
     output=$(<"$log")
     [[ $output != *containerd* ]] || fail shared
     case $scenario in

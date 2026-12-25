@@ -3,8 +3,10 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
-for fn in parse_args run in_list add_item scan_all scan_orphans kernel_abi scan_kernels \
-          scan_tmp step_tmp step_kernels step_usercache step_docker \
+source lib/log.sh
+lt_log_write() { :; }
+for fn in parse_args run in_list add_item scan_all scan_orphans kernel_abi scan_kernels kernel_removal_safe \
+          scan_tmp step_tmp step_kernels step_orphans toggle step_usercache step_docker \
           step_journal count_on is_on show_plan run_step configure_selected main; do
     code=$(awk -v name="$fn" 'index($0, name "() {") == 1 {show=1} show {print} show && /^}/ {exit}' Debian/clear.sh)
     [[ -n $code && $code != *'main "$@"'* ]] || fail "$fn"
@@ -127,6 +129,49 @@ info 'PASS 临时文件默认关闭、预演、系统策略、占用及无法判
     fault=query
     if output=$(main --yes 2>&1); then fail '扫描失败且未选项目时返回成功'; fi
     [[ $output == *旧内核扫描失败* && $output == *依赖包扫描失败* ]]
+
+    scan_tmp() { add_item tmp tmp none 0 0 ''; }
+    RED='' GREEN='' G_ERR='' G_OK='' trace=''
+    old=linux-image-6.12.30+deb13-amd64
+    header=linux-headers-6.12.30+deb13-common
+    choose_items() {
+        if [[ $scenario == off ]]; then toggle 0; fi
+    }
+    ask_yn() {
+        if [[ $1 == 仍然继续* ]]; then trace+='[拒绝]'; return 1; fi
+        [[ $1 == 确认开始清理* ]]
+    }
+    apt-get() {
+        [[ $1 == -s ]] || return 1
+        case $2 in
+            purge)
+                info "Purg $old"
+                if [[ $scenario == refuse ]]; then info 'Remv extra'; fi ;;
+            autoremove)
+                info 'Remv libok'
+                if [[ $trace != *'[grub]'* || $scenario == still ]]; then info "Purg $header"; fi ;;
+            *) return 1 ;;
+        esac
+    }
+    check_cleanup() {
+        local scenario=$1 expected=$2 summary=$3 status=$4 fault='' output rc=0
+        shift 4
+        if [[ $scenario == failed ]]; then fault=purge; fi
+        output=$(main "$@" 2>&1 || rc=$?; printf 'trace=%s rc=%s' "$trace" "$rc")
+        [[ $output == *"$summary"*"trace=$expected rc=$status" && $output == *普通依赖\ 1\ 个*头文件则跳过* ]] || fail "$scenario $output"
+        if [[ $scenario != normal ]]; then
+            [[ $output == *"仍会删除 $header"*跳过* && $output != *'apt_get autoremove'* ]] || fail "$scenario $output"
+        fi
+    }
+    purge="[purge -y $old $header]"
+    check_cleanup off '' '执行成功 0 项，跳过 1 项，失败 0 项' 0
+    check_cleanup off '' '已预演 0 项，跳过 1 项，失败 0 项' 0 --dry-run
+    check_cleanup refuse '[拒绝]' '执行成功 0 项，跳过 2 项，失败 0 项' 0
+    check_cleanup failed "$purge" '执行成功 0 项，跳过 1 项，失败 1 项' 1 --yes
+    check_cleanup still "${purge}[grub]" '执行成功 1 项，跳过 1 项，失败 0 项' 0 --yes
+    check_cleanup still '' '已预演 1 项，跳过 1 项，失败 0 项' 0 --yes --dry-run
+    check_cleanup normal "${purge}[grub][autoremove --purge -y]" '执行成功 2 项，跳过 0 项，失败 0 项' 0 --yes
+    info 'PASS 取消勾选、拒绝、失败、预演和成功后的依赖复核、统计与执行次数'
 )
 info 'PASS 保留运行中和最新内核，查询及依赖模拟失败返回非零'
 scan_all() {

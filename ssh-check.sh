@@ -307,6 +307,7 @@ check_sshd() {
   return 0
 }
 
+(( $# <= 1 )) || die '不接受附加参数，请使用 --help 查看用法。'
 case ${1:-} in
   -h|--help) printf '用法：bash ssh-check.sh\n读取本机 OpenSSH 服务端版本。退出码 0 不受影响，1 受影响，2 未找到，3 无法确认。\n'; exit 0 ;;
 esac

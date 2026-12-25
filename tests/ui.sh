@@ -15,9 +15,9 @@ main_header() {
     MENU_SUMMARY=' 内存 23%     磁盘 18%     负载 0.08'
     MENU_HEADER=(' 内存  1G/4G    磁盘  9G/50G' ' 内核  6.1.0  x86_64    运行 2 天' ' 整合版内置')
 }
-for name in kernel singbox q go docker motd; do eval "status_$name() { printf 'off|未安装'; }"; done
-status_swap() { printf 'on|2.0G %s swappiness 10' "$G_DOT"; }
-status_ssh_login() { printf 'warn|键盘交互已开启'; }
+for name in kernel singbox q go docker motd; do eval "status_$name() { MENU_STATUS='off|未安装'; }"; done
+status_swap() { MENU_STATUS="on|2.0G $G_DOT swappiness 10"; }
+status_ssh_login() { MENU_STATUS='warn|键盘交互已开启'; }
 fail() { printf 'FAIL 界面 · %s\n' "$*" >&2; exit 1; }
 
 # 使用真实绘制函数，逐行验证输出。保留未知控制序列，防止把异常输出过滤掉。

@@ -24,7 +24,7 @@ for f in update-motd/20-DSH{,-32,-mono,-mono-32} update-motd/25-sysinfo; do
     sh -n "$f"
     if command -v dash >/dev/null; then dash -n "$f"; fi
 done
-for t in maintenance hostname installers detection menu clear-input navigation ui submenus cleanup-errors swap-failures recovery services; do
+for t in args-keys orphans operations metrics maintenance hostname installers detection menu clear-input navigation ui submenus cleanup-errors swap-failures recovery services; do
     phase="tests/$t.sh"
     printf '检查 %s\n' "$t"
     rc=0

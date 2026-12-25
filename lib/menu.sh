@@ -3,6 +3,7 @@
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -69,7 +70,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -144,10 +147,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -198,9 +203,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -296,8 +317,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -306,10 +329,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -355,7 +379,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"

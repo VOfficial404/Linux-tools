@@ -268,12 +268,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -340,7 +399,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -415,10 +476,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -469,9 +532,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -567,8 +646,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -577,10 +658,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -626,7 +708,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -685,6 +767,8 @@ keys_of() {
     [[ -n $home ]] || { echo 0; return; }
     files=$(eff authorizedkeysfile)
     [[ -n $files ]] || files=".ssh/authorized_keys .ssh/authorized_keys2"
+    # OpenSSH 的 none 关闭公钥文件查找，不能误把家目录里的同名文件当作登录凭据。
+    [[ $files != none ]] || { echo 0; return; }
     for f in $files; do      # 这里需要按空格拆分，故意不加引号
         f=${f//"%h"/$home}
         f=${f//"%u"/$user}
@@ -783,7 +867,7 @@ enable_keyonly() {
 
 # apply_keyonly <root 登录方式：prohibit-password | no | keep>
 apply_keyonly() {
-    local root_mode=$1 me u n total=0 saved='' backup='' tmp
+    local root_mode=$1 me u n total=0 saved='' backup='' tmp need_admin=0 admin=''
     me=$(current_user)
     load_effective
     [[ -n $SSHD_T ]] || { warn "无法读取 sshd 配置（sshd -T 失败），请先修好现有配置。"; return 1; }
@@ -794,7 +878,8 @@ apply_keyonly() {
         root_mode=${root_mode/without-password/prohibit-password}
     fi
     case $root_mode in
-        yes|no|prohibit-password|forced-commands-only) ;;
+        no|forced-commands-only) need_admin=1 ;;
+        yes|prohibit-password) ;;
         *) warn "无法确定 root 登录方式，已取消。"; return 1 ;;
     esac
 
@@ -802,13 +887,18 @@ apply_keyonly() {
     section "各用户已配置的公钥"
     while read -r u; do
         n=$(keys_of "$u")
-        if [[ $u == root && ($root_mode == no || $root_mode == forced-commands-only) ]]; then
+        if [[ $u == root && $need_admin == 1 ]]; then
             badge "off|$n 把（root 不能登录交互式终端）"
             kv "$u" "$BADGE" 16; info "$KV"
             continue
         fi
         total=$(( total + n ))
         if (( n )); then
+            # -l 指定命令只查询该命令的授权，不启动 shell，也不接受仅有其他命令权限的用户。
+            if (( need_admin )) && [[ -z $admin ]] && command -v sudo >/dev/null &&
+               sudo -n -l -U "$u" -u root /bin/sh >/dev/null 2>&1; then
+                admin=$u
+            fi
             badge "on|$n 把"
         else
             badge "warn|没有公钥，禁止密码后将无法登录"
@@ -822,16 +912,24 @@ apply_keyonly() {
         warn "请先用菜单里的「添加公钥」，并确认用密钥能登录。"
         return 1
     fi
+    if (( need_admin )); then
+        if [[ -z $admin ]]; then
+            warn "root 将无法交互登录，未能确认有同一普通用户既有公钥又能通过 sudo 以 root 运行 /bin/sh，已取消。"
+            warn "请检查 sudo 是否可用及其授权，保留当前连接，另开 SSH 会话验证密钥登录和管理权限。"
+            return 1
+        fi
+        warn "请保留当前连接，先另开 SSH 会话用 $admin 验证密钥登录和 sudo 管理权限，确认可用后再继续。"
+    fi
     if [[ ! ($me == root && $root_mode == no) ]] && (( $(keys_of "$me") == 0 )); then
         warn "你当前使用的用户 $me 没有公钥，禁止密码登录后 $me 将无法登录。"
-        ask_yn "仍要继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+        ask_yn "仍要继续吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
     fi
     if grep -qsiE '^[[:space:]]*Match[[:space:]]' "$MAIN_CONF" "$CONF_DIR"/*.conf; then
         warn "sshd 配置里有 Match 段，它可能为部分用户或来源重新打开密码登录，请自行检查。"
     fi
 
     printf '\n'
-    ask_yn "确认禁止 SSH 密码登录吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+    ask_yn "确认禁止 SSH 密码登录吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
 
     # 暂存文件不匹配 *.conf，写完并设置权限后再替换。
     mkdir -p -- "$CONF_DIR" || return 1
@@ -875,9 +973,9 @@ apply_keyonly() {
     ok "已禁止 SSH 密码登录，现在只能用密钥登录。"
     printf '\n %s%s 不要关闭当前这个 SSH 窗口！%s先另开一个终端测试：\n\n' "$RED$BOLD" "$G_WARN" "$NC"
     info "   1. 用密钥能登录"
-    info "      $CYAN ssh $me@<服务器IP>$NC"
+    info "      $CYAN ssh ${admin:-$me}@<服务器IP>$NC"
     info "   2. 密码会被拒绝，应该提示 Permission denied (publickey)"
-    info "      $CYAN ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password $me@<服务器IP>$NC"
+    info "      $CYAN ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password ${admin:-$me}@<服务器IP>$NC"
     printf '\n'
     info " 如果登不上，在当前窗口（或服务商的 VNC / 控制台）执行下面这行即可恢复："
     info "   $CYAN rm -f $CONF && systemctl reload ssh$NC"
@@ -885,6 +983,7 @@ apply_keyonly() {
 
 restore_login() {
     if [[ ! -f $CONF ]]; then
+        LT_LOG_RESULT=skipped
         info " 没有应用过本脚本的配置，无需恢复。"
         return 0
     fi
@@ -912,47 +1011,108 @@ restore_login() {
 # -----------------------------------------------------------------------------
 # 添加公钥
 # -----------------------------------------------------------------------------
+# 仅在目标用户身份下执行。锁定目录，在同一文件系统暂存并保留原文件用于回滚。
+write_authorized_key() (
+    local home=$1 uid=$2 gid=$3 key work last digest result=added file=authorized_keys
+    umask 077
+    IFS= read -r key || return 1
+    [[ $EUID == "$uid" && $home == /* && ! -L $home ]] || return 1
+    cd -P -- "$home" || return 1
+    [[ $PWD == "${home%/}" && $(stat -c %u:%a .) =~ ^$uid:[0-7]?[0-7][0145][0145]$ ]] || return 1
+    [[ ! -L .ssh ]] || return 1
+    if [[ ! -e .ssh ]]; then
+        mkdir -m 700 -- .ssh || return 1
+    fi
+    [[ -d .ssh && ! -L .ssh ]] && cd -P -- .ssh || return 1
+    [[ $(stat -c %u .) == "$uid" ]] || return 1
+    exec 9<. || return 1
+    flock -xn 9 || return 1
+    chown "$uid:$gid" . && chmod 700 . || return 1
+    [[ $(stat -c %u:%g:%a .) == "$uid:$gid:700" ]] || return 1
+
+    work=$(mktemp -d .keys.XXXXXXXX) || return 1
+    trap 'rm -f -- "$work/new" "$work/old"; rmdir -- "$work"' EXIT
+    [[ ! -L $file ]] || return 1
+    if [[ -e $file ]]; then
+        [[ -f $file && $(stat -c %u:%h "$file") == "$uid:1" ]] || return 1
+        cat -- "$file" > "$work/new" || return 1
+        if grep -Fx -f - -- "$work/new" <<<"$key" >/dev/null; then
+            result=duplicate
+        elif [[ $? != 1 ]]; then
+            return 1
+        fi
+        if [[ $result == added && -s $work/new ]]; then
+            last=$(tail -c 1 -- "$work/new") || return 1
+            if [[ -n $last ]]; then
+                printf '\n' >> "$work/new" || return 1
+            fi
+        fi
+        ln -T -- "$file" "$work/old" || return 1
+    fi
+    if [[ $result == added ]]; then
+        printf '%s\n' "$key" >> "$work/new" || return 1
+    fi
+    chown "$uid:$gid" "$work/new" && chmod 600 "$work/new" || return 1
+    [[ $(stat -c %u:%g:%a:%h "$work/new") == "$uid:$gid:600:1" ]] || return 1
+    grep -Fx -f - -- "$work/new" <<<"$key" >/dev/null || return 1
+    digest=$(sha256sum < "$work/new") || return 1
+    mv -fT -- "$work/new" "$file" || return 1
+    if [[ -f $file && ! -L $file && ! -L $home/.ssh && $home/.ssh -ef . &&
+          $(stat -c %u:%g:%a .) == "$uid:$gid:700" &&
+          $(stat -c %u:%g:%a:%h "$file") == "$uid:$gid:600:1" ]] &&
+       sha256sum -c --status <<<"${digest%% *}  $file" &&
+       grep -Fx -f - -- "$file" <<<"$key" >/dev/null && ssh-keygen -lf "$file" >/dev/null 2>&1; then
+        printf '%s\n' "$result"
+        return 0
+    fi
+    if [[ -e $work/old ]]; then
+        mv -fT -- "$work/old" "$file" || {
+            trap - EXIT
+            printf '恢复失败，请检查 %s/.ssh/%s/old。\n' "$home" "$work" >&2
+        }
+    else
+        rm -f -- "$file"
+    fi
+    return 1
+)
+
 add_key() {
-    local user home group key tmp dir file fp
+    local user home uid gid key entry result
     page "SSH 禁止密码登录 $G_ARROW 添加公钥"
     info " 在你自己的电脑上执行 ${CYAN}ssh-keygen -t ed25519$NC 生成密钥，"
     info " 然后把 .pub 文件里的那一行粘贴到这里。"
     printf '\n'
-    user=$(ask_value "给哪个用户添加" "$(current_user)" '^[a-z_][a-z0-9_.-]*$' '用户名应以小写字母或下划线开头。') || return 2
-    home=$(getent passwd "$user" | cut -d: -f6)
-    [[ -n $home && -d $home ]] || { warn "用户 $user 不存在或没有家目录。"; return 1; }
-    group=$(id -gn "$user")
+    user=$(ask_value "给哪个用户添加" "$(current_user)" '^[a-z_][a-z0-9_.-]*$' '用户名应以小写字母或下划线开头。') || { LT_LOG_RESULT=cancelled; return 2; }
+    entry=$(getent passwd "$user") || { warn "无法读取用户信息。"; return 1; }
+    IFS=: read -r _ _ uid gid _ home _ <<<"$entry"
+    [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ && $home == /* ]] || {
+        warn "用户 $user 的属主、组或家目录无效。"; return 1;
+    }
 
-    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || return 1
+    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || { LT_LOG_RESULT=cancelled; return 1; }
     key=$READ_LINE
     printf '\n'
     if [[ $key == -----* ]]; then
         warn "这是私钥！私钥不要发给任何服务器，请粘贴 .pub 文件里的公钥。"
         return 1
     fi
-    tmp=$(mktemp) || return 1
-    printf '%s\n' "$key" > "$tmp"
-    if ! fp=$(ssh-keygen -lf "$tmp" 2>/dev/null); then
-        rm -f -- "$tmp"
+    if [[ -z $key || $key == *$'\n'* ]] || ! ssh-keygen -lf - <<<"$key" >/dev/null 2>&1; then
         warn "这不是有效的公钥，没有添加。"
         return 1
     fi
-    rm -f -- "$tmp"
 
-    dir="$home/.ssh"
-    file="$dir/authorized_keys"
-    # sshd 默认的 StrictModes 要求 .ssh 是 700、authorized_keys 不能被别人写
-    install -d -m 700 -o "$user" -g "$group" "$dir"
-    if [[ -f $file ]] && grep -qxF -- "$key" "$file"; then
-        info " 这把公钥已经在 $file 里了。"
-        return 0
+    # 不让 root 在普通用户可替换的路径上打开文件或修改权限。公钥只通过标准输入传递。
+    if ! result=$(setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+        env -i PATH=/usr/bin:/bin /bin/bash -uo pipefail -c \
+        "$(declare -f write_authorized_key)"$'\nwrite_authorized_key "$@"' bash "$home" "$uid" "$gid" <<<"$key"); then
+        warn "写入或校验公钥失败，请检查家目录、文件类型、属主和权限。"
+        return 1
     fi
-    # 原文件最后一行没有换行时先补上，否则新公钥会接在上一行末尾
-    [[ -s $file && -n $(tail -c 1 "$file") ]] && echo >> "$file"
-    printf '%s\n' "$key" >> "$file"
-    chown "$user:$group" "$file"
-    chmod 600 "$file"
-    ok "已添加到 $file（$(awk '{ print $2, $NF }' <<<"$fp")）"
+    case $result in
+        added) ok "已添加到 $home/.ssh/authorized_keys" ;;
+        duplicate) LT_LOG_RESULT=skipped; info " 这把公钥已经在 $home/.ssh/authorized_keys 里了。" ;;
+        *) warn "无法确认公钥写入结果。"; return 1 ;;
+    esac
 }
 
 # -----------------------------------------------------------------------------
@@ -979,7 +1139,7 @@ interactive_apply() {
         warn "你现在是用 root 登录的，完全禁止 root 后将不能再用 root 登录。"
         ask_yn "仍要继续吗？" n || return 0
     fi
-    apply_keyonly "$mode"
+    lt_run ssh.keyonly apply_keyonly "$mode"
 }
 
 menu() {
@@ -1005,10 +1165,10 @@ menu() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) interactive_apply; [[ $? == 2 ]] && continue ;;
-            2) add_key ;;
+            2) lt_run ssh.add-key add_key ;;
             3)
                 page "SSH 登录方式 $G_ARROW 恢复"
-                ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; restore_login; } ;;
+                ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; lt_run ssh.restore restore_login; } ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -1017,11 +1177,12 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --status)  action=status ;;
         --restore) action=restore ;;
         -h|--help) usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
@@ -1029,11 +1190,12 @@ main() {
 
     case $action in
         status)  show_status ;;
-        restore) restore_login ;;
+        restore) lt_run ssh.restore restore_login ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

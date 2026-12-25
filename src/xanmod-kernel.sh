@@ -12,6 +12,7 @@ set -euo pipefail
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # @include lib/menu.sh
 
@@ -139,6 +140,8 @@ case "$KERNEL_CHOICE" in
   *) clear_screen; info " 已取消，没有做任何修改。"; exit 0 ;;
 esac
 
+lt_log_begin xanmod.install
+trap 'lt_log_finish "$?"' EXIT
 page "安装 XanMod 内核 $G_ARROW ${BRANCH^^}"
 kv 系统 "$PRETTY_NAME（$DEBIAN_CODENAME）"; info "$KV"
 kv CPU级别 "$CPU_LEVEL"; info "$KV"
@@ -204,7 +207,7 @@ temp_key=$(mktemp)
 cleanup() {
   rm -f "$temp_key"
 }
-trap cleanup EXIT
+trap 'lt_log_finish "$?"; cleanup' EXIT
 
 # 创建 keyrings 目录
 mkdir -p /etc/apt/keyrings

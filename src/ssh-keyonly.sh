@@ -30,6 +30,7 @@ SSHD=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # @include lib/menu.sh
 
@@ -79,6 +80,8 @@ keys_of() {
     [[ -n $home ]] || { echo 0; return; }
     files=$(eff authorizedkeysfile)
     [[ -n $files ]] || files=".ssh/authorized_keys .ssh/authorized_keys2"
+    # OpenSSH 的 none 关闭公钥文件查找，不能误把家目录里的同名文件当作登录凭据。
+    [[ $files != none ]] || { echo 0; return; }
     for f in $files; do      # 这里需要按空格拆分，故意不加引号
         f=${f//"%h"/$home}
         f=${f//"%u"/$user}
@@ -177,7 +180,7 @@ enable_keyonly() {
 
 # apply_keyonly <root 登录方式：prohibit-password | no | keep>
 apply_keyonly() {
-    local root_mode=$1 me u n total=0 saved='' backup='' tmp
+    local root_mode=$1 me u n total=0 saved='' backup='' tmp need_admin=0 admin=''
     me=$(current_user)
     load_effective
     [[ -n $SSHD_T ]] || { warn "无法读取 sshd 配置（sshd -T 失败），请先修好现有配置。"; return 1; }
@@ -188,7 +191,8 @@ apply_keyonly() {
         root_mode=${root_mode/without-password/prohibit-password}
     fi
     case $root_mode in
-        yes|no|prohibit-password|forced-commands-only) ;;
+        no|forced-commands-only) need_admin=1 ;;
+        yes|prohibit-password) ;;
         *) warn "无法确定 root 登录方式，已取消。"; return 1 ;;
     esac
 
@@ -196,13 +200,18 @@ apply_keyonly() {
     section "各用户已配置的公钥"
     while read -r u; do
         n=$(keys_of "$u")
-        if [[ $u == root && ($root_mode == no || $root_mode == forced-commands-only) ]]; then
+        if [[ $u == root && $need_admin == 1 ]]; then
             badge "off|$n 把（root 不能登录交互式终端）"
             kv "$u" "$BADGE" 16; info "$KV"
             continue
         fi
         total=$(( total + n ))
         if (( n )); then
+            # -l 指定命令只查询该命令的授权，不启动 shell，也不接受仅有其他命令权限的用户。
+            if (( need_admin )) && [[ -z $admin ]] && command -v sudo >/dev/null &&
+               sudo -n -l -U "$u" -u root /bin/sh >/dev/null 2>&1; then
+                admin=$u
+            fi
             badge "on|$n 把"
         else
             badge "warn|没有公钥，禁止密码后将无法登录"
@@ -216,16 +225,24 @@ apply_keyonly() {
         warn "请先用菜单里的「添加公钥」，并确认用密钥能登录。"
         return 1
     fi
+    if (( need_admin )); then
+        if [[ -z $admin ]]; then
+            warn "root 将无法交互登录，未能确认有同一普通用户既有公钥又能通过 sudo 以 root 运行 /bin/sh，已取消。"
+            warn "请检查 sudo 是否可用及其授权，保留当前连接，另开 SSH 会话验证密钥登录和管理权限。"
+            return 1
+        fi
+        warn "请保留当前连接，先另开 SSH 会话用 $admin 验证密钥登录和 sudo 管理权限，确认可用后再继续。"
+    fi
     if [[ ! ($me == root && $root_mode == no) ]] && (( $(keys_of "$me") == 0 )); then
         warn "你当前使用的用户 $me 没有公钥，禁止密码登录后 $me 将无法登录。"
-        ask_yn "仍要继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+        ask_yn "仍要继续吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
     fi
     if grep -qsiE '^[[:space:]]*Match[[:space:]]' "$MAIN_CONF" "$CONF_DIR"/*.conf; then
         warn "sshd 配置里有 Match 段，它可能为部分用户或来源重新打开密码登录，请自行检查。"
     fi
 
     printf '\n'
-    ask_yn "确认禁止 SSH 密码登录吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+    ask_yn "确认禁止 SSH 密码登录吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
 
     # 暂存文件不匹配 *.conf，写完并设置权限后再替换。
     mkdir -p -- "$CONF_DIR" || return 1
@@ -269,9 +286,9 @@ apply_keyonly() {
     ok "已禁止 SSH 密码登录，现在只能用密钥登录。"
     printf '\n %s%s 不要关闭当前这个 SSH 窗口！%s先另开一个终端测试：\n\n' "$RED$BOLD" "$G_WARN" "$NC"
     info "   1. 用密钥能登录"
-    info "      $CYAN ssh $me@<服务器IP>$NC"
+    info "      $CYAN ssh ${admin:-$me}@<服务器IP>$NC"
     info "   2. 密码会被拒绝，应该提示 Permission denied (publickey)"
-    info "      $CYAN ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password $me@<服务器IP>$NC"
+    info "      $CYAN ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password ${admin:-$me}@<服务器IP>$NC"
     printf '\n'
     info " 如果登不上，在当前窗口（或服务商的 VNC / 控制台）执行下面这行即可恢复："
     info "   $CYAN rm -f $CONF && systemctl reload ssh$NC"
@@ -279,6 +296,7 @@ apply_keyonly() {
 
 restore_login() {
     if [[ ! -f $CONF ]]; then
+        LT_LOG_RESULT=skipped
         info " 没有应用过本脚本的配置，无需恢复。"
         return 0
     fi
@@ -306,47 +324,108 @@ restore_login() {
 # -----------------------------------------------------------------------------
 # 添加公钥
 # -----------------------------------------------------------------------------
+# 仅在目标用户身份下执行。锁定目录，在同一文件系统暂存并保留原文件用于回滚。
+write_authorized_key() (
+    local home=$1 uid=$2 gid=$3 key work last digest result=added file=authorized_keys
+    umask 077
+    IFS= read -r key || return 1
+    [[ $EUID == "$uid" && $home == /* && ! -L $home ]] || return 1
+    cd -P -- "$home" || return 1
+    [[ $PWD == "${home%/}" && $(stat -c %u:%a .) =~ ^$uid:[0-7]?[0-7][0145][0145]$ ]] || return 1
+    [[ ! -L .ssh ]] || return 1
+    if [[ ! -e .ssh ]]; then
+        mkdir -m 700 -- .ssh || return 1
+    fi
+    [[ -d .ssh && ! -L .ssh ]] && cd -P -- .ssh || return 1
+    [[ $(stat -c %u .) == "$uid" ]] || return 1
+    exec 9<. || return 1
+    flock -xn 9 || return 1
+    chown "$uid:$gid" . && chmod 700 . || return 1
+    [[ $(stat -c %u:%g:%a .) == "$uid:$gid:700" ]] || return 1
+
+    work=$(mktemp -d .keys.XXXXXXXX) || return 1
+    trap 'rm -f -- "$work/new" "$work/old"; rmdir -- "$work"' EXIT
+    [[ ! -L $file ]] || return 1
+    if [[ -e $file ]]; then
+        [[ -f $file && $(stat -c %u:%h "$file") == "$uid:1" ]] || return 1
+        cat -- "$file" > "$work/new" || return 1
+        if grep -Fx -f - -- "$work/new" <<<"$key" >/dev/null; then
+            result=duplicate
+        elif [[ $? != 1 ]]; then
+            return 1
+        fi
+        if [[ $result == added && -s $work/new ]]; then
+            last=$(tail -c 1 -- "$work/new") || return 1
+            if [[ -n $last ]]; then
+                printf '\n' >> "$work/new" || return 1
+            fi
+        fi
+        ln -T -- "$file" "$work/old" || return 1
+    fi
+    if [[ $result == added ]]; then
+        printf '%s\n' "$key" >> "$work/new" || return 1
+    fi
+    chown "$uid:$gid" "$work/new" && chmod 600 "$work/new" || return 1
+    [[ $(stat -c %u:%g:%a:%h "$work/new") == "$uid:$gid:600:1" ]] || return 1
+    grep -Fx -f - -- "$work/new" <<<"$key" >/dev/null || return 1
+    digest=$(sha256sum < "$work/new") || return 1
+    mv -fT -- "$work/new" "$file" || return 1
+    if [[ -f $file && ! -L $file && ! -L $home/.ssh && $home/.ssh -ef . &&
+          $(stat -c %u:%g:%a .) == "$uid:$gid:700" &&
+          $(stat -c %u:%g:%a:%h "$file") == "$uid:$gid:600:1" ]] &&
+       sha256sum -c --status <<<"${digest%% *}  $file" &&
+       grep -Fx -f - -- "$file" <<<"$key" >/dev/null && ssh-keygen -lf "$file" >/dev/null 2>&1; then
+        printf '%s\n' "$result"
+        return 0
+    fi
+    if [[ -e $work/old ]]; then
+        mv -fT -- "$work/old" "$file" || {
+            trap - EXIT
+            printf '恢复失败，请检查 %s/.ssh/%s/old。\n' "$home" "$work" >&2
+        }
+    else
+        rm -f -- "$file"
+    fi
+    return 1
+)
+
 add_key() {
-    local user home group key tmp dir file fp
+    local user home uid gid key entry result
     page "SSH 禁止密码登录 $G_ARROW 添加公钥"
     info " 在你自己的电脑上执行 ${CYAN}ssh-keygen -t ed25519$NC 生成密钥，"
     info " 然后把 .pub 文件里的那一行粘贴到这里。"
     printf '\n'
-    user=$(ask_value "给哪个用户添加" "$(current_user)" '^[a-z_][a-z0-9_.-]*$' '用户名应以小写字母或下划线开头。') || return 2
-    home=$(getent passwd "$user" | cut -d: -f6)
-    [[ -n $home && -d $home ]] || { warn "用户 $user 不存在或没有家目录。"; return 1; }
-    group=$(id -gn "$user")
+    user=$(ask_value "给哪个用户添加" "$(current_user)" '^[a-z_][a-z0-9_.-]*$' '用户名应以小写字母或下划线开头。') || { LT_LOG_RESULT=cancelled; return 2; }
+    entry=$(getent passwd "$user") || { warn "无法读取用户信息。"; return 1; }
+    IFS=: read -r _ _ uid gid _ home _ <<<"$entry"
+    [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ && $home == /* ]] || {
+        warn "用户 $user 的属主、组或家目录无效。"; return 1;
+    }
 
-    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || return 1
+    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || { LT_LOG_RESULT=cancelled; return 1; }
     key=$READ_LINE
     printf '\n'
     if [[ $key == -----* ]]; then
         warn "这是私钥！私钥不要发给任何服务器，请粘贴 .pub 文件里的公钥。"
         return 1
     fi
-    tmp=$(mktemp) || return 1
-    printf '%s\n' "$key" > "$tmp"
-    if ! fp=$(ssh-keygen -lf "$tmp" 2>/dev/null); then
-        rm -f -- "$tmp"
+    if [[ -z $key || $key == *$'\n'* ]] || ! ssh-keygen -lf - <<<"$key" >/dev/null 2>&1; then
         warn "这不是有效的公钥，没有添加。"
         return 1
     fi
-    rm -f -- "$tmp"
 
-    dir="$home/.ssh"
-    file="$dir/authorized_keys"
-    # sshd 默认的 StrictModes 要求 .ssh 是 700、authorized_keys 不能被别人写
-    install -d -m 700 -o "$user" -g "$group" "$dir"
-    if [[ -f $file ]] && grep -qxF -- "$key" "$file"; then
-        info " 这把公钥已经在 $file 里了。"
-        return 0
+    # 不让 root 在普通用户可替换的路径上打开文件或修改权限。公钥只通过标准输入传递。
+    if ! result=$(setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+        env -i PATH=/usr/bin:/bin /bin/bash -uo pipefail -c \
+        "$(declare -f write_authorized_key)"$'\nwrite_authorized_key "$@"' bash "$home" "$uid" "$gid" <<<"$key"); then
+        warn "写入或校验公钥失败，请检查家目录、文件类型、属主和权限。"
+        return 1
     fi
-    # 原文件最后一行没有换行时先补上，否则新公钥会接在上一行末尾
-    [[ -s $file && -n $(tail -c 1 "$file") ]] && echo >> "$file"
-    printf '%s\n' "$key" >> "$file"
-    chown "$user:$group" "$file"
-    chmod 600 "$file"
-    ok "已添加到 $file（$(awk '{ print $2, $NF }' <<<"$fp")）"
+    case $result in
+        added) ok "已添加到 $home/.ssh/authorized_keys" ;;
+        duplicate) LT_LOG_RESULT=skipped; info " 这把公钥已经在 $home/.ssh/authorized_keys 里了。" ;;
+        *) warn "无法确认公钥写入结果。"; return 1 ;;
+    esac
 }
 
 # -----------------------------------------------------------------------------
@@ -373,7 +452,7 @@ interactive_apply() {
         warn "你现在是用 root 登录的，完全禁止 root 后将不能再用 root 登录。"
         ask_yn "仍要继续吗？" n || return 0
     fi
-    apply_keyonly "$mode"
+    lt_run ssh.keyonly apply_keyonly "$mode"
 }
 
 menu() {
@@ -399,10 +478,10 @@ menu() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) interactive_apply; [[ $? == 2 ]] && continue ;;
-            2) add_key ;;
+            2) lt_run ssh.add-key add_key ;;
             3)
                 page "SSH 登录方式 $G_ARROW 恢复"
-                ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; restore_login; } ;;
+                ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; lt_run ssh.restore restore_login; } ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -411,11 +490,12 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --status)  action=status ;;
         --restore) action=restore ;;
         -h|--help) usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
@@ -423,11 +503,12 @@ main() {
 
     case $action in
         status)  show_status ;;
-        restore) restore_login ;;
+        restore) lt_run ssh.restore restore_login ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

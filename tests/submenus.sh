@@ -111,8 +111,8 @@ printf 'PASS 七个独立工具的子菜单、权限提示、卸载保留与 swa
     BANNER_ROWS=(' 演示')
     ITEM_ID=(orphans tmp docker) ITEM_ON=(1 0 0) ITEM_AVAIL=(1 1 0)
     ITEM_TITLE=('不再需要的依赖包' '临时文件' Docker)
-    ITEM_INFO=('4 个，约 120M' 50M 未安装)
-    ITEM_NOTE=('可能一并删除部分旧内核。执行 apt-get autoremove --purge' '可能误删在用文件，建议服务空闲时执行。默认不选。' '')
+    ITEM_INFO=('普通依赖 4 个，约 120M' 50M 未安装)
+    ITEM_NOTE=('复核时含旧内核或头文件则跳过整次依赖清理。' '可能误删在用文件，建议服务空闲时执行。默认不选。' '')
     for COLUMNS in 24 36 40 80; do
         LINES=10
         check_build 0
@@ -123,8 +123,10 @@ printf 'PASS 七个独立工具的子菜单、权限提示、卸载保留与 swa
     done
 )
 (
-    source <(sed -n '/^motd_install_logo() {/,/^}/p; /^do_clear() {/,/^}/p; /^do_motd() {/,/^}/p; /^preset_menu() {/,/^}/p; /^do_\(tcpquality\|nodequality\|regioncheck\)() {/,/^}/p' menu.sh)
-    status_motd() { printf 'off|未安装'; }
+    source <(sed -n '/^motd_cancel() /p; /^motd_install_logo() {/,/^}/p; /^do_motd() {/,/^}/p' menu.sh)
+    source <(sed -n '/^do_clear() {/,/^}/p; /^preset_menu() {/,/^}/p; /^do_\(tcpquality\|nodequality\|regioncheck\)() {/,/^}/p' menu.sh)
+    lt_run() { [[ $1 == motd.remove-logo ]] || fail '日志操作名错误'; shift; "$@"; }
+    status_motd() { MENU_STATUS='off|未安装'; }
     fetch_remote() { fail '触发第三方下载'; }
     run_remote() { fail '执行第三方脚本'; }
     pause() { fail '意外执行功能'; }
@@ -138,5 +140,6 @@ printf 'PASS 七个独立工具的子菜单、权限提示、卸载保留与 swa
     ask_yn() { [[ $2 == n ]] || fail '删除标志默认应取消'; asked=1; return 1; }
     motd_install_logo
     (( asked == 1 )) || fail '未询问删除标志'
+    [[ $LT_LOG_RESULT == cancelled ]] || fail '未记录取消删除标志'
 )
 printf 'PASS 复选框、窄屏风险、登录标志取消和第三方菜单安全返回\n'

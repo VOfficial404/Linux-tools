@@ -266,12 +266,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -338,7 +397,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -413,10 +474,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -467,9 +530,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -565,8 +644,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -575,10 +656,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -624,7 +706,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -888,7 +970,7 @@ stop_swapfile() {
     used=$(( (10#$used + 1048575) / 1048576 ))
     if (( used > 10#$avail )); then
         warn "$SWAPFILE 里有约 $(human_mb "$used") 数据，可用内存只有 $(human_mb "$avail")，关闭可能导致进程被系统杀掉。"
-        ask_yn "仍要关闭吗？" n || return 1
+        ask_yn "仍要关闭吗？" n || { LT_LOG_RESULT=cancelled; return 1; }
     fi
     step "正在关闭 $SWAPFILE（里面的数据会移回内存，可能需要一点时间）..."
     swapoff "$SWAPFILE" || { warn "swapoff 失败。"; return 1; }
@@ -904,6 +986,7 @@ remove_swapfile() {
     fstab_has_swapfile || entry_status=$?
     (( entry_status < 2 )) || { warn "无法读取 /etc/fstab。"; return 1; }
     if [[ ! -e $SWAPFILE && $entry_status == 1 ]]; then
+        LT_LOG_RESULT=skipped
         info " 没有 $SWAPFILE，无需删除。其他 swap 未改动。"
         return 0
     fi
@@ -1041,7 +1124,7 @@ interactive_add() {
         ask_yn "创建 $(human_mb "$mb") 的 $SWAPFILE 吗？" y || return 0
     fi
     printf '\n'
-    add_swap "$mb"
+    lt_run swap.add add_swap "$mb"
 }
 
 interactive_remove() {
@@ -1050,7 +1133,7 @@ interactive_remove() {
         ask_yn "删除 $SWAPFILE 吗？（swap 分区和 zram 不受影响）" n || return 0
         printf '\n'
     fi
-    remove_swapfile
+    lt_run swap.remove remove_swapfile
 }
 
 interactive_swappiness() {
@@ -1061,7 +1144,7 @@ interactive_swappiness() {
     printf '\n'
     v=$(ask_value "swappiness" "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)" '^[0-9]+$') || return 2
     printf '\n'
-    set_swappiness "$v"
+    lt_run swap.swappiness set_swappiness "$v"
 }
 
 menu() {
@@ -1098,26 +1181,37 @@ menu() {
 main() {
     local action='' arg='' mb
     case ${1:-} in
-        -a|--add)        action=add; shift; arg="$*" ;;
+        -a|--add)
+            (( $# == 2 || $# == 3 )) || die "请指定一个大小，可另写单位。"
+            arg=$2
+            if (( $# == 3 )); then
+                [[ $3 =~ ^[MmGg][Bb]?$ ]] || die "大小单位不合法。"
+                arg+=" $3"
+            fi
+            mb=$(parse_size "$arg") || die "大小格式不对，例：2G、512M、1024"
+            (( mb >= 64 )) || die "swap 至少要 64M。"
+            action=add ;;
         -r|--remove)     (( $# == 1 )) || die "删除操作不接受附加参数。"; action=remove ;;
-        -s|--swappiness) (( $# == 2 )) || die "请指定一个 swappiness 值。"; action=swappiness; arg=$2 ;;
-        -h|--help)       usage; exit 0 ;;
-        '') ;;
+        -s|--swappiness)
+            (( $# == 2 )) && [[ $2 =~ ^0*[0-9]{1,3}$ ]] && (( 10#$2 <= 100 )) ||
+                die "请指定一个 0 到 100 之间的 swappiness 值。"
+            action=swappiness; arg=$2 ;;
+        -h|--help) (( $# == 1 )) || die "帮助不接受附加参数。"; usage; exit 0 ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
     detect_container
 
     case $action in
-        add)
-            mb=$(parse_size "$arg") || die "大小格式不对：${arg:-（空）}，例：2G、512M、1024"
-            add_swap "$mb" ;;
-        remove)     remove_swapfile ;;
-        swappiness) set_swappiness "$arg" ;;
+        add)        lt_run swap.add add_swap "$mb" ;;
+        remove)     lt_run swap.remove remove_swapfile ;;
+        swappiness) lt_run swap.swappiness set_swappiness "$arg" ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。非交互使用请加 --add / --remove / --swappiness。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

@@ -70,6 +70,8 @@ git clone https://github.com/VOfficial404/Linux-tools.git && cd Linux-tools && s
 | 软件与工具 · 9–13 | sing-box 节点、DNS 查询工具 q、Go 语言环境、Docker + Compose、SSH 登录面板 |
 | 网络测试 · 14–16 | TCP 线路测试、节点综合测试、流媒体解锁检测。运行时下载第三方脚本，节点综合测试上传 IP 和结果前会要求确认，默认取消 |
 
+执行系统变更或网络测试后，可用 `sudo tail -n 20 /var/log/linux-tools/operations.log` 查看最近的[操作日志](docs/README.md#操作日志)。只读预览、状态查询和清理预演不写日志。只有系统清理支持 `--dry-run`，安装和恢复命令收到额外参数会拒绝运行。
+
 每一项的细节、单独运行子脚本的方法、常见问题和构建说明见 **[使用说明](docs/README.md)**。
 
 ## 开发与检查

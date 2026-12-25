@@ -273,12 +273,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -345,7 +404,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -420,10 +481,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -474,9 +537,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -572,8 +651,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -582,10 +663,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -631,7 +713,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -795,12 +877,13 @@ is_on() {
 #   6.1.0-21-amd64 / 6.1.0-21-cloud-amd64 -> 6.1.0-21      （Debian 12）
 #   6.12.38+deb13-amd64                   -> 6.12.38+deb13 （Debian 13）
 kernel_abi() {
-    [[ $1 =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9]+)?(\+[A-Za-z0-9.~]+)?) ]] && printf '%s' "${BASH_REMATCH[1]}"
+    [[ ${1%%:*} =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9]+)?(\+[A-Za-z0-9.~]+)?)(-|$) ]] && printf '%s' "${BASH_REMATCH[1]}"
 }
 
 KERNEL_PURGE=(); KERNEL_KEEP=()
 scan_kernels() {
     local title="旧内核"
+    KERNEL_KEEP=(); KERNEL_PURGE=()
     if (( IS_CONTAINER )); then
         add_item kernels "$title" "容器内不涉及内核" 0 0 ""
         return
@@ -810,11 +893,11 @@ scan_kernels() {
     running_abi=$(kernel_abi "$RUNNING_KERNEL") || running_abi=''
     # 只查询一次，避免分别匹配时因未安装 headers 把查询错误与无结果混淆。
     packages=$(dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package} ${Version}\n' |
-        awk '$1 ~ /^(ii|rc)$/ && $2 ~ /^linux-(image|headers)-[0-9]/ { print $1, $2, $3 }') || return 1
+        awk '$1 ~ /^(ii|hi|rc)$/ && $2 ~ /^linux-(image|headers)-[0-9]/ { print $1, $2, $3 }') || return 1
 
     while read -r status pkg ver; do
-        [[ $status == ii && $pkg == linux-image-* ]] || continue
-        [[ -n $running_abi && $(kernel_abi "${pkg#linux-image-}") == "$running_abi" ]] && found=1
+        [[ $status != rc && $pkg == linux-image-* ]] || continue
+        [[ -n $running_abi && ${pkg%%:*} == "linux-image-$RUNNING_KERNEL" ]] && found=1
         if [[ -z $newest_ver ]] || dpkg --compare-versions "$ver" gt "$newest_ver"; then
             newest_pkg=$pkg; newest_ver=$ver
         elif (( $? != 1 )); then
@@ -827,14 +910,13 @@ scan_kernels() {
         add_item kernels "$title" "运行中的内核不是通过 apt 安装的，为安全起见跳过" 0 0 ""
         return
     fi
-    newest_abi=$(kernel_abi "${newest_pkg#linux-image-}")
+    newest_abi=$(kernel_abi "${newest_pkg#linux-image-}") || return 1
 
     # 同时处理只剩配置文件（rc 状态）的旧内核包
     while read -r status pkg ver; do
-        abi=$(kernel_abi "${pkg#linux-*-}")
-        [[ -n $abi ]] || continue        # linux-image-amd64 等元包不带版本号，永远不动
-        if [[ $abi == "$running_abi" || $abi == "$newest_abi" ]]; then
-            [[ $status == ii ]] && KERNEL_KEEP+=("$pkg")
+        abi=$(kernel_abi "${pkg#linux-*-}") || continue
+        if [[ $status == hi || $abi == "$running_abi" || $abi == "$newest_abi" ]]; then
+            KERNEL_KEEP+=("$pkg")
         else
             KERNEL_PURGE+=("$pkg")
         fi
@@ -849,9 +931,27 @@ scan_kernels() {
     fi
 }
 
+# 保留项按包名保护所有架构。只有明确列出的旧内核允许删除，不能靠去掉架构扩大范围。
+kernel_removal_safe() {
+    local p=$1 keep
+    [[ $p =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || return 1
+    for keep in "${KERNEL_KEEP[@]}"; do
+        [[ ${p%%:*} != "${keep%%:*}" ]] || return 1
+    done
+    case ${p%%:*} in
+        linux-image-[0-9]*|linux-headers-[0-9]*)
+            (( ! IS_CONTAINER && ${#KERNEL_KEEP[@]} )) && in_list "$p" "${KERNEL_PURGE[@]}" ;;
+        linux-image*|linux-headers*|linux-modules*|linux-base|linux-signed-*|linux-kbuild-*|linux-xanmod*)
+            return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 step_kernels() {
-    local sim p extra=()
-    if ! sim=$(LC_ALL=C apt-get -s purge "${KERNEL_PURGE[@]}" 2>&1); then
+    local sim p extra=() removed=0
+    local args=(purge -y "${KERNEL_PURGE[@]}")
+    if (( ! ${#KERNEL_PURGE[@]} )); then STEP_SKIPPED=1; return 0; fi
+    if ! sim=$(LC_ALL=C apt-get -s "${args[@]}" -o DPkg::Lock::Timeout=120 2>&1); then
         warn "apt 模拟删除失败，跳过内核清理："
         printf '%s\n' "$sim" | tail -n 3 >&2
         return 1
@@ -859,26 +959,29 @@ step_kernels() {
     local action rest
     while read -r action p rest; do
         [[ $action == Purg || $action == Remv ]] || continue
-        in_list "$p" "${KERNEL_PURGE[@]}" || extra+=("$p")
+        if ! kernel_removal_safe "$p"; then
+            warn "无法安全删除 $p，已放弃内核清理。"
+            return 1
+        fi
+        if in_list "$p" "${KERNEL_PURGE[@]}"; then
+            removed=1
+        else
+            extra+=("$p")
+        fi
     done <<<"$sim"
+    if (( ! removed )); then STEP_SKIPPED=1; return 0; fi
 
     if (( ${#extra[@]} )); then
-        for p in "${extra[@]}"; do
-            if in_list "$p" "${KERNEL_KEEP[@]}"; then
-                warn "apt 会连带删除需要保留的 $p，已放弃内核清理。"
-                return 1
-            fi
-        done
         warn "apt 表示还会连带删除以下软件包："
         printf '      %s\n' "${extra[@]}" >&2
         if (( ASSUME_YES )); then
             warn "自动模式不允许连带删除，已跳过内核清理。"
             return 1
         fi
-        ask_yn "仍然继续吗？" n || { STEP_SKIPPED=1; return 0; }
+        ask_yn "仍然继续吗？" n || { STEP_SKIPPED=1; LT_LOG_RESULT=cancelled; return 0; }
     fi
 
-    run apt_get purge -y "${KERNEL_PURGE[@]}" || return 1
+    run apt_get "${args[@]}" || return 1
     if command -v update-grub >/dev/null 2>&1; then
         run update-grub || return 1
     fi
@@ -888,19 +991,59 @@ step_kernels() {
 # ---- 2. 不再需要的依赖包 -----------------------------------------------------
 ORPHANS=()
 scan_orphans() {
-    local p simulation action rest
-    simulation=$(LC_ALL=C apt-get -s autoremove --purge) || return 1
+    local p simulation action rest plan=() deps=() kernel=''
+    local -A approved=()
+    if [[ ${1:-} == recheck ]]; then
+        # 软件包多时也只遍历一次已确认清单，架构后缀属于完整包名。
+        for p in "${ORPHANS[@]}"; do approved["$p"]=1; done
+    else
+        ORPHANS=()
+    fi
+    if ! simulation=$(LC_ALL=C apt-get -s autoremove --purge -y -o DPkg::Lock::Timeout=120); then
+        warn "apt 模拟清理依赖失败。"
+        return 1
+    fi
     while read -r action p rest; do
-        [[ $action == Purg || $action == Remv ]] && ORPHANS+=("$p")
+        [[ $action == Purg || $action == Remv ]] || continue
+        if ! kernel_removal_safe "$p"; then
+            warn "无法安全删除 $p，已放弃依赖清理。"
+            return 1
+        fi
+        if [[ ${1:-} == recheck && -z ${approved[$p]:-} ]]; then
+            warn "apt 新增了未经确认的删除项 $p，请重新扫描。"
+            return 1
+        fi
+        plan+=("$p")
+        case $p in
+            linux-image-*|linux-headers-*) kernel=$p ;;
+            *) deps+=("$p") ;;
+        esac
     done <<<"$simulation"
+
+    if [[ ${1:-} == recheck ]]; then
+        # 先查完整份清单，避免旧内核掩盖后面的新增项。只有内核步骤能删除旧内核。
+        if [[ -n $kernel ]]; then
+            warn "依赖清理仍会删除 $kernel，已跳过本次 autoremove。"
+            STEP_SKIPPED=1
+        elif (( ! ${#plan[@]} )); then
+            STEP_SKIPPED=1
+        fi
+        return 0
+    fi
+    ORPHANS=("${plan[@]}")
     if (( ${#ORPHANS[@]} )); then
-        add_item orphans "不再需要的依赖包" "${#ORPHANS[@]} 个，约 $(human_kb "$(pkgs_kb "${ORPHANS[@]}")")" 1 1 \
-            "可能一并删除部分旧内核。执行 apt-get autoremove --purge"
+        local note='复核时含旧内核或头文件则跳过整次依赖清理。'
+        [[ -z $kernel ]] || note+="扫描发现 $kernel。"
+        add_item orphans "不再需要的依赖包" "普通依赖 ${#deps[@]} 个，约 $(human_kb "$(pkgs_kb "${deps[@]}")")" 1 1 "$note"
     else
         add_item orphans "不再需要的依赖包" "没有" 0 0 ""
     fi
 }
-step_orphans() { run apt_get autoremove --purge -y; }
+step_orphans() {
+    scan_orphans recheck || return 1
+    if (( STEP_SKIPPED )); then return 0; fi
+    run apt_get autoremove --purge -y
+}
 
 # ---- 3. APT 下载缓存 ---------------------------------------------------------
 scan_aptcache() {
@@ -937,7 +1080,7 @@ step_journal() {
 
 # ---- 5. 已轮转的旧日志 -------------------------------------------------------
 # syslog.1、*.log.2.gz 之类 logrotate 留下的历史文件；不碰 /var/log/journal
-ROTATED_FIND=(/var/log -xdev -path /var/log/journal -prune -o -type f
+ROTATED_FIND=(/var/log -xdev '(' -path /var/log/journal -o -path "$LT_LOG_DIR" ')' -prune -o -type f
     '(' -name '*.gz' -o -name '*.xz' -o -name '*.zst' -o -name '*.old' -o -regex '.*\.[0-9]+' ')')
 scan_rotated() {
     local kb
@@ -951,7 +1094,7 @@ scan_rotated() {
 step_rotated() { run find "${ROTATED_FIND[@]}" -exec rm -f -- {} +; }
 
 # ---- 6. 截断当前日志 ---------------------------------------------------------
-ACTIVE_LOG_FIND=(/var/log -xdev -path /var/log/journal -prune -o -type f -size +0
+ACTIVE_LOG_FIND=(/var/log -xdev '(' -path /var/log/journal -o -path "$LT_LOG_DIR" ')' -prune -o -type f -size +0
     '(' -name '*.log' -o -name syslog -o -name messages -o -name debug ')')
 scan_truncate() {
     local kb
@@ -1123,7 +1266,7 @@ check_build() {
                 journal) detail="占用${detail#当前占用}"; brief=$detail ;;
             esac
             case ${ITEM_ID[i]} in
-                orphans)   level=warn; brief='可能连带删除旧内核' ;;
+                orphans)   level=warn; brief='含旧内核或头文件则跳过' ;;
                 truncate) level=danger; brief="清零 ${brief#约 }" ;;
                 tmp)       level=warn; brief='可能误删在用文件' ;;
                 docker)    level=warn; brief='删除已停止的容器' ;;
@@ -1321,7 +1464,7 @@ show_plan() {
                 fi ;;
             truncate) extra='保留文件，清空后丢失排障记录' ;;
             usercache) extra='缓存需重建，下次使用会变慢' ;;
-            orphans) extra='可能一并删除部分旧内核' ;;
+            orphans) extra=${ITEM_NOTE[i]} ;;
             tmp)
                 extra='/tmp、/var/tmp，无法识别所有在用文件。'
                 if [[ $TMP_POLICY == system ]]; then
@@ -1347,7 +1490,14 @@ run_step() {
     local title=$1 fn=$2
     STEP_SKIPPED=0
     printf '\n %s%s%s %s%s%s\n' "$CYAN" "$G_SEL" "$NC" "$BOLD" "$title" "$NC"
-    if ! "$fn"; then
+    local rc=0
+    if (( ! DRY_RUN )); then lt_log_begin "clear.${fn#step_}"; fi
+    "$fn" || rc=$?
+    if (( ! DRY_RUN )); then
+        if (( STEP_SKIPPED && ! rc )) && [[ -z $LT_LOG_RESULT ]]; then LT_LOG_RESULT=skipped; fi
+        lt_log_finish "$rc"
+    fi
+    if (( rc )); then
         warn "「$title」失败，请检查上方错误。"
         return 1
     fi
@@ -1419,4 +1569,5 @@ main() {
     (( failed == 0 ))
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

@@ -28,6 +28,7 @@ SYSCTL_FILE="/etc/sysctl.d/99-zz-swappiness.conf"
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # @include lib/menu.sh
 
@@ -137,7 +138,7 @@ stop_swapfile() {
     used=$(( (10#$used + 1048575) / 1048576 ))
     if (( used > 10#$avail )); then
         warn "$SWAPFILE 里有约 $(human_mb "$used") 数据，可用内存只有 $(human_mb "$avail")，关闭可能导致进程被系统杀掉。"
-        ask_yn "仍要关闭吗？" n || return 1
+        ask_yn "仍要关闭吗？" n || { LT_LOG_RESULT=cancelled; return 1; }
     fi
     step "正在关闭 $SWAPFILE（里面的数据会移回内存，可能需要一点时间）..."
     swapoff "$SWAPFILE" || { warn "swapoff 失败。"; return 1; }
@@ -153,6 +154,7 @@ remove_swapfile() {
     fstab_has_swapfile || entry_status=$?
     (( entry_status < 2 )) || { warn "无法读取 /etc/fstab。"; return 1; }
     if [[ ! -e $SWAPFILE && $entry_status == 1 ]]; then
+        LT_LOG_RESULT=skipped
         info " 没有 $SWAPFILE，无需删除。其他 swap 未改动。"
         return 0
     fi
@@ -290,7 +292,7 @@ interactive_add() {
         ask_yn "创建 $(human_mb "$mb") 的 $SWAPFILE 吗？" y || return 0
     fi
     printf '\n'
-    add_swap "$mb"
+    lt_run swap.add add_swap "$mb"
 }
 
 interactive_remove() {
@@ -299,7 +301,7 @@ interactive_remove() {
         ask_yn "删除 $SWAPFILE 吗？（swap 分区和 zram 不受影响）" n || return 0
         printf '\n'
     fi
-    remove_swapfile
+    lt_run swap.remove remove_swapfile
 }
 
 interactive_swappiness() {
@@ -310,7 +312,7 @@ interactive_swappiness() {
     printf '\n'
     v=$(ask_value "swappiness" "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)" '^[0-9]+$') || return 2
     printf '\n'
-    set_swappiness "$v"
+    lt_run swap.swappiness set_swappiness "$v"
 }
 
 menu() {
@@ -347,26 +349,37 @@ menu() {
 main() {
     local action='' arg='' mb
     case ${1:-} in
-        -a|--add)        action=add; shift; arg="$*" ;;
+        -a|--add)
+            (( $# == 2 || $# == 3 )) || die "请指定一个大小，可另写单位。"
+            arg=$2
+            if (( $# == 3 )); then
+                [[ $3 =~ ^[MmGg][Bb]?$ ]] || die "大小单位不合法。"
+                arg+=" $3"
+            fi
+            mb=$(parse_size "$arg") || die "大小格式不对，例：2G、512M、1024"
+            (( mb >= 64 )) || die "swap 至少要 64M。"
+            action=add ;;
         -r|--remove)     (( $# == 1 )) || die "删除操作不接受附加参数。"; action=remove ;;
-        -s|--swappiness) (( $# == 2 )) || die "请指定一个 swappiness 值。"; action=swappiness; arg=$2 ;;
-        -h|--help)       usage; exit 0 ;;
-        '') ;;
+        -s|--swappiness)
+            (( $# == 2 )) && [[ $2 =~ ^0*[0-9]{1,3}$ ]] && (( 10#$2 <= 100 )) ||
+                die "请指定一个 0 到 100 之间的 swappiness 值。"
+            action=swappiness; arg=$2 ;;
+        -h|--help) (( $# == 1 )) || die "帮助不接受附加参数。"; usage; exit 0 ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
     detect_container
 
     case $action in
-        add)
-            mb=$(parse_size "$arg") || die "大小格式不对：${arg:-（空）}，例：2G、512M、1024"
-            add_swap "$mb" ;;
-        remove)     remove_swapfile ;;
-        swappiness) set_swappiness "$arg" ;;
+        add)        lt_run swap.add add_swap "$mb" ;;
+        remove)     lt_run swap.remove remove_swapfile ;;
+        swappiness) lt_run swap.swappiness set_swappiness "$arg" ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。非交互使用请加 --add / --remove / --swappiness。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

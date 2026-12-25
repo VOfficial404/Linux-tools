@@ -25,7 +25,9 @@ set -uo pipefail
 # 通过管道或 bash -c 运行时没有脚本路径，此时不找本地仓库
 BASE_DIR=''
 if [[ -n ${BASH_SOURCE[0]:-} && -f ${BASH_SOURCE[0]} ]]; then
-    BASE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    BASE_DIR=${BASH_SOURCE[0]%/*}
+    [[ $BASE_DIR != "${BASH_SOURCE[0]}" ]] || BASE_DIR=.
+    BASE_DIR=$(cd -- "${BASE_DIR:-/}" && pwd) || BASE_DIR=''
 fi
 
 # 在线下载地址，可用环境变量改成自己的分支或镜像
@@ -54,6 +56,7 @@ BUNDLED=0  # build.sh 在嵌入子脚本时置为 1
 MOTD_FILE="/etc/motd"
 MOTD_DIR="/etc/update-motd.d"
 MOTD_BACKUP="/etc/motd.bak-linux-tools"
+MOTD_STATE=/var/lib/linux-tools-motd
 
 # 退出时删除临时目录，并恢复光标和终端设置（方向键菜单会隐藏光标）
 TUI=0
@@ -319,6 +322,64 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # 退出时要恢复的终端设置
 (( TUI )) && { STTY_SAVED=$(stty -g </dev/tty 2>/dev/null) || STTY_SAVED=''; }
@@ -355,6 +416,7 @@ human_kb() {
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -421,7 +483,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -496,10 +560,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -550,9 +616,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -648,8 +730,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -658,10 +742,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -707,7 +792,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -807,7 +892,14 @@ run_script() {
     local envs=() path rel rc
     while [[ ${1:-} =~ ^[A-Z_][A-Z0-9_]*= ]]; do envs+=("$1"); shift; done
     rel=$1; shift
-    path=$(fetch_script "$rel") || return 127
+    if ! path=$(fetch_script "$rel"); then
+        # 预演和只读检查不写日志。成功启动后，由子脚本按具体操作记录。
+        if [[ $rel != "$SSH_CHECK" && ${1:-} != --dry-run ]]; then
+            lt_log_begin "fetch.${rel##*/}"
+            lt_log_finish 127
+        fi
+        return 127
+    fi
 
     run_banner "运行 $rel${1:+ $*}"
     printf '\n'
@@ -841,52 +933,76 @@ detect_system() {
         )
     fi
     ARCH=$(uname -m)
-    IS_CONTAINER=0
-    if [[ -f /.dockerenv ]] || systemd-detect-virt --quiet --container 2>/dev/null; then
-        IS_CONTAINER=1
+    IFS= read -r MENU_KERNEL 2>/dev/null </proc/sys/kernel/osrelease || MENU_KERNEL=$(uname -r)
+    IS_CONTAINER=0 VIRT=''
+    [[ ! -f /.dockerenv ]] || IS_CONTAINER=1
+    if command -v systemd-detect-virt >/dev/null; then
+        if (( ! IS_CONTAINER )) && systemd-detect-virt --quiet --container 2>/dev/null; then IS_CONTAINER=1; fi
+        VIRT=$(systemd-detect-virt 2>/dev/null) || VIRT=''
+        if [[ $VIRT == none ]]; then VIRT='物理机'; fi
     fi
-    VIRT=$(systemd-detect-virt 2>/dev/null) || VIRT=''
-    [[ $VIRT == none ]] && VIRT='物理机'
 }
 
+# 只限制菜单状态探测，不干预实际操作。Debian 的 coreutils 提供 timeout。
+menu_probe() {
+    if command -v timeout >/dev/null; then timeout -k 1 2 "$@"; else "$@"; fi
+}
+
+# 状态直接写入 MENU_STATUS，避免每个菜单项都启动子 shell。
 status_kernel() {
-    if [[ $(uname -r) == *xanmod* ]]; then
-        printf 'on|正在使用 XanMod'
-    elif dpkg-query -W -f='${db:Status-Abbrev}\n' 'linux-xanmod*' 2>/dev/null | grep -q '^ii'; then
-        printf 'warn|已安装 XanMod，重启后生效'
+    local packages=''
+    if [[ $MENU_KERNEL == *xanmod* ]]; then
+        MENU_STATUS='on|正在使用 XanMod'
+        return
+    fi
+    if command -v dpkg-query >/dev/null; then
+        packages=$(menu_probe dpkg-query -W -f='${db:Status-Abbrev}\n' 'linux-xanmod*' 2>/dev/null) || {
+            if (( $? != 1 )); then MENU_STATUS='info|状态待确认'; return; fi
+        }
+    fi
+    if [[ $packages == ii* || $packages == *$'\nii'* ]]; then MENU_STATUS='warn|已安装 XanMod，重启后生效'
+    else MENU_STATUS='off|未安装'; fi
+}
+
+service_status() {
+    local service=$1 version=$2
+    if menu_probe systemctl is-active --quiet "$service" 2>/dev/null; then
+        MENU_STATUS="on|$version 运行中"
+    elif (( $? == 3 )); then
+        MENU_STATUS="warn|$version 未运行"
     else
-        printf 'off|未安装'
+        MENU_STATUS="warn|$version 状态待确认"
     fi
 }
 
 status_singbox() {
     local v
     if command -v sing-box >/dev/null 2>&1; then
-        v=$(sing-box version 2>/dev/null | awk 'NR == 1 { print $NF }')
-        if systemctl is-active --quiet sing-box 2>/dev/null; then
-            printf 'on|%s 运行中' "$v"
-        else
-            printf 'warn|%s 未运行' "$v"
-        fi
+        v=$(menu_probe sing-box version 2>/dev/null) || v=''
+        v=${v%%$'\n'*}; v=${v##* }
+        service_status sing-box "${v:-版本未知}"
     else
-        printf 'off|未安装'
+        MENU_STATUS='off|未安装'
     fi
 }
 
 status_q() {
-    if command -v q >/dev/null 2>&1; then printf 'on|已安装'; else printf 'off|未安装'; fi
+    if command -v q >/dev/null 2>&1; then MENU_STATUS='on|已安装'; else MENU_STATUS='off|未安装'; fi
 }
 
 status_swap() {
-    local mb sw=''
-    mb=$(awk '/^SwapTotal:/ { print int($2 / 1024); exit }' /proc/meminfo 2>/dev/null)
-    if (( ${mb:-0} > 0 )); then
-        sw=$(cat /proc/sys/vm/swappiness 2>/dev/null) || sw=''
-        printf 'on|%s%s' \
-            "$(awk -v m="$mb" 'BEGIN { if (m >= 1024) printf "%.1fG", m / 1024; else printf "%dM", m }')" \
-            "${sw:+ $G_DOT swappiness $sw}"
+    local mb=${MENU_SWAP_MB:-} sw='' size tenth
+    if [[ -z $mb ]]; then MENU_STATUS='info|容量未知'; return; fi
+    if (( mb > 0 )); then
+        read -r sw 2>/dev/null </proc/sys/vm/swappiness || sw=''
+        size="${mb}M"
+        if (( mb >= 1024 )); then
+            tenth=$(( (mb * 10 + 512) / 1024 ))
+            size="$(( tenth/10 )).$(( tenth%10 ))G"
+        fi
+        MENU_STATUS="on|$size${sw:+ $G_DOT swappiness $sw}"
     else
-        printf 'warn|未启用'
+        MENU_STATUS='warn|未启用'
     fi
 }
 
@@ -908,70 +1024,84 @@ ssh_config_status() {
 }
 
 status_ssh_login() {
-    local sshd config
-    sshd=$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)
-    [[ -x $sshd ]] || { printf 'off|未安装 sshd'; return; }
-    config=$("$sshd" -T 2>/dev/null) || { printf 'warn|无法读取配置'; return; }
-    if ! systemctl is-active --quiet ssh.service sshd.service ssh.socket sshd.socket 2>/dev/null; then
-        printf 'warn|未确认服务运行'
+    local sshd=sshd config
+    if ! command -v sshd >/dev/null; then
+        sshd=/usr/sbin/sshd
+        [[ -x $sshd ]] || { MENU_STATUS='off|未安装 sshd'; return; }
+    fi
+    config=$(menu_probe "$sshd" -T 2>/dev/null) || { MENU_STATUS='warn|无法读取配置'; return; }
+    if ! menu_probe systemctl is-active --quiet ssh.service sshd.service ssh.socket sshd.socket 2>/dev/null; then
+        MENU_STATUS='warn|未确认服务运行'
         return
     fi
-    ssh_config_status <<<"$config"
+    MENU_STATUS=$(ssh_config_status <<<"$config")
 }
 
 status_docker() {
-    local v
+    local output v
     if command -v docker >/dev/null 2>&1; then
-        v=$(docker --version 2>/dev/null | awk '{ gsub(",", "", $3); print $3 }')
-        if systemctl is-active --quiet docker 2>/dev/null; then
-            printf 'on|%s 运行中' "$v"
-        else
-            printf 'warn|%s 未运行' "$v"
-        fi
+        output=$(menu_probe docker --version 2>/dev/null) || output=''
+        read -r _ _ v _ <<<"$output"
+        v=${v%,}
+        service_status docker "${v:-版本未知}"
     else
-        printf 'off|未安装'
+        MENU_STATUS='off|未安装'
     fi
 }
 
 status_go() {
+    local output v
     if [[ -x /usr/local/go/bin/go ]]; then
-        printf 'on|%s' "$(GOTOOLCHAIN=local /usr/local/go/bin/go version 2>/dev/null | awk '{ print $3 }')"
+        output=$(GOTOOLCHAIN=local menu_probe /usr/local/go/bin/go version 2>/dev/null) || output=''
+        read -r _ _ v _ <<<"$output"
+        MENU_STATUS="on|${v:-版本未知}"
     else
-        printf 'off|未安装'
+        MENU_STATUS='off|未安装'
     fi
-}
-
-# 当前安装的 logo 文件名（没有则为空）。
-# 手动安装时常用小写的 20-dsh-32，所以大小写都要认
-installed_logo() {
-    local f
-    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
-        [[ -f $f ]] && { printf '%s' "${f##*/}"; return; }
-    done
 }
 
 status_motd() {
-    local logo parts=()
-    logo=$(installed_logo)
-    [[ -n $logo ]] && parts+=("logo $logo")
+    local f parts=()
+    for f in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
+        if [[ -f $f ]]; then parts+=("logo ${f##*/}"); break; fi
+    done
     [[ -f $MOTD_DIR/25-sysinfo ]] && parts+=("系统信息面板")
-    if (( ${#parts[@]} )); then
-        printf 'on|%s' "${parts[*]}"
-    else
-        printf 'off|未安装'
-    fi
+    if (( ${#parts[@]} )); then MENU_STATUS="on|${parts[*]}"
+    else MENU_STATUS='off|未安装'; fi
 }
 
 # -----------------------------------------------------------------------------
 # 主菜单
 # -----------------------------------------------------------------------------
+# 同一轮刷新只读一次内存统计，缺少字段时不沿用上次的读数。
+menu_memory() {
+    local field value unit
+    MENU_MEM_TOTAL=0 MENU_MEM_AVAILABLE=-1 MENU_SWAP_MB=''
+    while read -r field value unit; do
+        [[ $unit == kB && $value =~ ^[0-9]{1,16}$ ]] || continue
+        case $field in
+            MemTotal:) MENU_MEM_TOTAL=$((10#$value)) ;;
+            MemAvailable:) MENU_MEM_AVAILABLE=$((10#$value)) ;;
+            SwapTotal:) MENU_SWAP_MB=$((10#$value / 1024)) ;;
+            *) continue ;;
+        esac
+        if (( MENU_MEM_TOTAL && MENU_MEM_AVAILABLE >= 0 )) && [[ -n $MENU_SWAP_MB ]]; then break; fi
+    done
+    return 0
+}
+
 main_header() {
-    local mt=0 ma=0 dt=0 du=0 up=0 load ut hu ht mem disk mp='?' dp='?' kernel
-    read -r mt ma < <(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { printf "%.0f %.0f\n", t, (a == "" ? -1 : a) }' /proc/meminfo 2>/dev/null)
-    read -r dt du < <(df -Pk / 2>/dev/null | awk 'NR == 2 { printf "%.0f %.0f\n", $2, $3 }')
-    up=$(awk '{ print int($1) }' /proc/uptime 2>/dev/null)
-    load=$(awk '{ print $1 }' /proc/loadavg 2>/dev/null)
-    up=${up:-0}
+    local mt ma dt=0 du=0 up=0 load ut hu ht mem disk mp='?' dp='?' stats
+    menu_memory 2>/dev/null </proc/meminfo || menu_memory </dev/null
+    mt=$MENU_MEM_TOTAL ma=$MENU_MEM_AVAILABLE
+    if stats=$(LC_ALL=C df -k --output=size,used / 2>/dev/null); then
+        read -r dt du <<<"${stats##*$'\n'}"
+        if [[ ! $dt =~ ^[1-9][0-9]{0,15}$ || ! $du =~ ^(0|[1-9][0-9]{0,15})$ ]]; then dt=0; fi
+    fi
+    read -r up _ 2>/dev/null </proc/uptime || up=0
+    up=${up%%.*}
+    [[ $up =~ ^[0-9]{1,12}$ ]] || up=0
+    read -r load _ 2>/dev/null </proc/loadavg || load='?'
     if (( up >= 86400 )); then ut="$(( up / 86400 )) 天 $(( up % 86400 / 3600 )) 小时"
     elif (( up >= 3600 )); then ut="$(( up / 3600 )) 小时 $(( up % 3600 / 60 )) 分"
     else ut="$(( up / 60 )) 分钟"; fi
@@ -979,7 +1109,7 @@ main_header() {
     MENU_SOURCE=在线版
     if (( BUNDLED )); then MENU_SOURCE=整合版
     elif [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then MENU_SOURCE=本地版; fi
-    MENU_HOST=$(hostname 2>/dev/null) || MENU_HOST=''
+    IFS= read -r MENU_HOST 2>/dev/null </proc/sys/kernel/hostname || MENU_HOST=$(hostname 2>/dev/null) || MENU_HOST=''
     MENU_OS=$OS_NAME
     if [[ $OS_ID == debian && $OS_NAME =~ ^Debian[[:space:]]GNU/Linux[[:space:]]([0-9]+) ]]; then
         MENU_OS="Debian ${BASH_REMATCH[1]}"
@@ -992,7 +1122,6 @@ main_header() {
     if [[ -n $MENU_ALERT ]]; then MENU_ALERT=" $YELLOW$G_WARN $MENU_ALERT$NC"; fi
 
     # 保存数值，缩放只改变排版，不重复探测服务。较高窗口才展开详情。
-    kernel=$(uname -r)
     mem=未知; disk=未知
     if [[ $mp != '?' ]]; then
         human_kb $(( mt-ma )); hu=$HUMAN; human_kb "$mt"; ht=$HUMAN
@@ -1003,7 +1132,7 @@ main_header() {
         bar "${dp%?}" 8; disk="$BAR $hu/$ht"
     fi
     MENU_HEADER=(" ${DIM}内存$NC  $mem    ${DIM}磁盘$NC  $disk"
-                 " ${DIM}内核$NC $kernel  $ARCH${VIRT:+  $VIRT}    ${DIM}运行$NC $ut"
+                 " ${DIM}内核$NC $MENU_KERNEL  $ARCH${VIRT:+  $VIRT}    ${DIM}运行$NC $ut"
                  " $DIM$(script_source)$NC")
 }
 
@@ -1012,19 +1141,27 @@ build_main_menu() {
     main_header
     menu_group '系统维护'
     menu_item 1 '系统清理' '' '先扫描空间，再勾选清理项。可预演，确认后才删除。' '' '可先预演，确认后删'
-    menu_item 2 'Swap 管理' "$(status_swap)" '添加、调整或删除 /swapfile，也可设置 swappiness。' '' '调整容量和使用策略'
-    menu_item 3 'XanMod 内核与网络优化' "$(status_kernel)" '选择内核分支并配置 BBR 等网络参数，启用新内核需要重启。' 'XanMod 内核' '切换内核需重启'
+    status_swap
+    menu_item 2 'Swap 管理' "$MENU_STATUS" '添加、调整或删除 /swapfile，也可设置 swappiness。' '' '调整容量和使用策略'
+    status_kernel
+    menu_item 3 'XanMod 内核与网络优化' "$MENU_STATUS" '选择内核分支并配置 BBR 等网络参数，启用新内核需要重启。' 'XanMod 内核' '切换内核需重启'
     menu_item 4 'OpenSSH 安全检查' 'info|只读' '检查 OpenSSH 版本是否受 CVE-2024-6387（regreSSHion）影响。' 'SSH 安全检查' 'CVE-2024-6387'
-    menu_item 5 'SSH 登录方式' "$(status_ssh_login)" '添加公钥、禁用密码或恢复登录方式。修改前请保留当前连接。' '' '保留连接，验证密钥'
+    status_ssh_login
+    menu_item 5 'SSH 登录方式' "$MENU_STATUS" '添加公钥、禁用密码或恢复登录方式。修改前请保留当前连接。' '' '保留连接，验证密钥'
     menu_item 6 '修改主机名' '' '同步更新 /etc/hosts 和 cloud-init 设置，避免重启后还原。' '' '同步 hosts 配置'
     menu_item 7 'TCP 握手安全检查' '' 'CVE-2026-98432  检查内核，可选择升级或临时缓解。' 'TCP 握手检查' 'CVE-2026-98432'
     menu_item 8 'NoisyTCP 安全检查' '' 'CVE-2026-99288  检查内核和网卡，可选择升级或临时缓解。' 'NoisyTCP 检查' 'CVE-2026-99288'
     menu_group '软件与工具'
-    menu_item 9 'sing-box 节点' "$(status_singbox)" '安装或管理服务，配置 AnyTLS、AnyReality 节点并生成导入链接。' '' '管理节点与服务'
-    menu_item 10 'DNS 查询工具 q' "$(status_q)" '添加官方软件源，安装或升级 DNS 查询工具 q。' '' '安装或升级 q'
-    menu_item 11 'Go 语言环境' "$(status_go)" '安装最新或指定版本到 /usr/local/go，校验 SHA-256。' '' '安装最新或指定版本'
-    menu_item 12 'Docker + Compose' "$(status_docker)" '安装、升级或卸载 Docker 和 Compose，卸载时默认保留数据。' '' '卸载默认保留数据'
-    menu_item 13 'SSH 登录面板' "$(status_motd)" '预览或设置登录时显示的标志与系统信息，也可恢复默认内容。' '' '预览、安装或还原'
+    status_singbox
+    menu_item 9 'sing-box 节点' "$MENU_STATUS" '安装或管理服务，配置 AnyTLS、AnyReality 节点并生成导入链接。' '' '管理节点与服务'
+    status_q
+    menu_item 10 'DNS 查询工具 q' "$MENU_STATUS" '添加官方软件源，安装或升级 DNS 查询工具 q。' '' '安装或升级 q'
+    status_go
+    menu_item 11 'Go 语言环境' "$MENU_STATUS" '安装最新或指定版本到 /usr/local/go，校验 SHA-256。' '' '安装最新或指定版本'
+    status_docker
+    menu_item 12 'Docker + Compose' "$MENU_STATUS" '安装、升级或卸载 Docker 和 Compose，卸载时默认保留数据。' '' '卸载默认保留数据'
+    status_motd
+    menu_item 13 'SSH 登录面板' "$MENU_STATUS" '预览或设置登录时显示的标志与系统信息，也可恢复默认内容。' '' '预览、安装或还原'
     menu_group '网络测试' '第三方脚本'
     menu_item 14 'TCP 线路测试' '' '从 ibsgss/TcpQuality 下载脚本，可选择 IPv4、国际线路或全部测试。' '' '下载 TcpQuality'
     menu_item 15 '节点综合测试' 'warn|上传 IP 和结果' 'NodeQuality 将信息发送至 nodequality.com，确认时默认取消。' '' '默认取消'
@@ -1109,7 +1246,8 @@ do_apt_install() {
 do_go() {
     local ver
     page "安装 Go 语言环境"
-    badge "$(status_go)" 40
+    status_go
+    badge "$MENU_STATUS" 40
     info " 当前：$BADGE"
     info " 安装到 /usr/local/go，PATH 写入 /etc/profile.d/go.sh。"
     printf '\n'
@@ -1120,28 +1258,130 @@ do_go() {
 }
 
 # ---- 登录面板 motd -----------------------------------------------------------
-# 只处理工具支持的四种文件名，保留自定义面板和备份。
-remove_logos() {
-    local file keep=${1:-}
-    for file in "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32}; do
-        [[ $file == "$keep" || ( -n $keep && $file -ef $keep ) ]] && continue
-        rm -f -- "$file" || { warn "删除 $file 失败"; return 1; }
-    done
-    return 0
+# 只信任私有目录里的单链接数据文件。菜单入口已检查 root 身份。
+motd_state_ready() {
+    local dir=$MOTD_STATE
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || return 1
+    fi
+    [[ ! -L $MOTD_DIR && ( ! -e $MOTD_DIR || -d $MOTD_DIR ) &&
+        ! -L $dir && -d $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || {
+        warn "面板或记录目录不安全，请检查 $MOTD_DIR 和 $dir"; return 1
+    }
 }
 
-# 先在同一文件系统写完，再替换，避免安装失败时丢失原面板。
-motd_install_file() {
-    local src=$1 dest=$2 tmp
-    mkdir -p -- "$MOTD_DIR" && tmp=$(mktemp "$MOTD_DIR/.linux-tools.XXXXXX") || {
-        warn "无法在 $MOTD_DIR 创建临时文件"; return 1
-    }
-    if ! install -m 0755 -- "$src" "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
-        rm -f -- "$tmp"
-        warn "安装 $dest 失败"
-        return 1
+motd_regular() {
+    [[ ! -L $1 && -f $1 && $(stat -c %h -- "$1") == 1 ]]
+}
+
+motd_record_valid() {
+    motd_regular "$1" && [[ -O $1 && $(stat -c %a -- "$1") == 600 ]]
+}
+
+# 同内容的替换文件也不接管。10-uname 另记停用前的权限。
+motd_signature() {
+    local meta sum
+    motd_regular "$1" && meta=$(stat -c '%d:%i:%u:%g:%a' -- "$1") && sum=$(sha256sum < "$1") || return 1
+    printf '%s %s\n' "${sum%% *}" "$meta"
+}
+
+motd_save() {
+    local tmp
+    tmp=$(mktemp "$MOTD_STATE/.new.XXXXXX") || return 1
+    if ! printf '%s\n' "$2" > "$tmp" || ! motd_record_valid "$tmp" || ! mv -fT -- "$tmp" "$1"; then
+        rm -f -- "$tmp"; return 1
     fi
 }
+
+motd_preserve() {
+    warn "没有可靠记录或文件已更改，已保留 $1，请手动检查。"
+    LT_LOG_RESULT=skipped
+}
+
+# 外层操作共享本次是否有实际变更。保留冲突文件不算执行失败。
+motd_finish() {
+    if (( ! motd_changed )); then
+        [[ $LT_LOG_RESULT == skipped ]] || info ' 没有需要修改的登录信息。'
+        LT_LOG_RESULT=skipped
+    elif [[ $LT_LOG_RESULT == skipped ]]; then
+        LT_LOG_RESULT=partial
+    elif [[ -n $1 ]]; then
+        ok "$1"
+    fi
+}
+
+motd_matches() {
+    motd_record_valid "$1" && printf '%s\n' "$2" | cmp -s -- - "$1"
+}
+
+# 继续处理其他独立文件，任何实际删除失败都优先于跳过。
+motd_remove_files() {
+    local keep=$1 file record sig
+    shift
+    for file in "$@"; do
+        [[ $file == "$keep" || ( -n $keep && ! -L $file && $file -ef $keep ) ]] && continue
+        record=$MOTD_STATE/${file##*/}
+        if [[ -e $file || -L $file ]]; then
+            if ! sig=$(motd_signature "$file") || ! motd_matches "$record" "$sig"; then
+                motd_preserve "$file"
+                continue
+            fi
+            rm -- "$file" || { warn "删除 $file 失败"; return 1; }
+            motd_changed=1
+        elif [[ ! -e $record && ! -L $record ]]; then
+            continue
+        elif ! motd_record_valid "$record"; then
+            motd_preserve "$record"; continue
+        fi
+        rm -- "$record" || { warn "清理 $record 失败"; return 1; }
+    done
+}
+
+remove_logos() {
+    local motd_changed=0
+    LT_LOG_RESULT=''
+    motd_state_ready || return 1
+    motd_remove_files '' "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32} || return 1
+    motd_finish '已删除登录标志'
+}
+
+# 先写记录再发布同一文件系统上的临时文件，发布失败时恢复旧记录。
+motd_install_file() {
+    local src=$1 dest=$2 tmp record=$MOTD_STATE/${2##*/} old='' sig
+    LT_LOG_RESULT=''
+    motd_state_ready && mkdir -p -- "$MOTD_DIR" || return 1
+    if [[ -e $dest || -L $dest ]]; then
+        if ! old=$(motd_signature "$dest") || ! motd_matches "$record" "$old"; then
+            motd_preserve "$dest"; return 0
+        fi
+    elif [[ -e $record || -L $record ]] && ! motd_record_valid "$record"; then
+        motd_preserve "$record"; return 0
+    fi
+    tmp=$(mktemp "$MOTD_DIR/.linux-tools.XXXXXX") || return 1
+    if install -m 0755 -- "$src" "$tmp" && sig=$(motd_signature "$tmp") && motd_save "$record" "$sig"; then
+        if [[ -n $old ]]; then
+            if [[ $(motd_signature "$dest") == "$old" ]] && mv -fT -- "$tmp" "$dest"; then return 0; fi
+            motd_save "$record" "$old" || warn "恢复记录失败，请检查 $record"
+        else
+            if mv -nT -- "$tmp" "$dest" && [[ ! -e $tmp ]]; then return 0; fi
+            rm -f -- "$record" || warn "清理记录失败，请检查 $record"
+        fi
+    fi
+    rm -f -- "$tmp"
+    warn "安装 $dest 失败"
+    return 1
+}
+
+motd_replace_logo() {
+    local motd_changed=1
+    motd_install_file "$1" "$2" || return 1
+    [[ $LT_LOG_RESULT != skipped ]] || return 0
+    ok "已安装 $2"
+    motd_remove_files "$2" "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32} || return 1
+    motd_finish ''
+}
+
+motd_cancel() { LT_LOG_RESULT=cancelled; }
 
 motd_install_logo() {
     local logos=(20-DSH 20-DSH-32 20-DSH-mono 20-DSH-mono-32) f src
@@ -1159,8 +1399,10 @@ motd_install_logo() {
         [1-4]) f=${logos[MENU_CHOICE - 1]} ;;
         5)
             page "登录面板 $G_ARROW logo"
-            ask_yn '删除已安装的登录标志吗？系统信息面板会保留。' n || return 0
-            remove_logos && ok "已删除登录标志"
+            ask_yn '删除本工具安装且未改动的登录标志吗？系统信息面板会保留。' n || {
+                lt_run motd.remove-logo motd_cancel; return
+            }
+            lt_run motd.remove-logo remove_logos
             pause; return ;;
         *) return ;;
     esac
@@ -1172,8 +1414,10 @@ motd_install_logo() {
     sh "$src"
     printf '\n'
     if ask_yn "安装这个 logo 吗？" y; then
-        motd_install_file "$src" "$MOTD_DIR/$f" && remove_logos "$MOTD_DIR/$f" && ok "已安装 $MOTD_DIR/$f"
+        lt_run motd.install-logo motd_replace_logo "$src" "$MOTD_DIR/$f"
         pause
+    else
+        lt_run motd.install-logo motd_cancel
     fi
 }
 
@@ -1181,17 +1425,57 @@ motd_install_sysinfo() {
     local src
     src=$(fetch_script update-motd/25-sysinfo) || return
     motd_install_file "$src" "$MOTD_DIR/25-sysinfo" || return 1
+    [[ $LT_LOG_RESULT != skipped ]] || return 0
     ok "已安装 $MOTD_DIR/25-sysinfo"
     if ! command -v last >/dev/null 2>&1; then
         warn "没有 last 命令，面板里的登录记录会显示为空。Debian 13 可执行：apt install wtmpdb libpam-wtmpdb"
     fi
 }
 
+# 只撤销本工具清除的执行位。权限来自校验过的八进制字段，不执行记录内容。
+motd_uname() {
+    local file=$MOTD_DIR/10-uname record=$MOTD_STATE/10-uname sig mode original disabled
+    if [[ ! -e $file && ! -L $file && ! -e $record && ! -L $record ]]; then return 0; fi
+    sig=$(motd_signature "$file") || { motd_preserve "$file"; return 0; }
+    mode=${sig##*:}
+    if [[ -e $record || -L $record ]]; then
+        if ! motd_record_valid "$record" || ! read -r original _ < "$record" ||
+            [[ ! $original =~ ^[0-7]{1,3}$ ]] || (( !(8#$original & 0111) )); then
+            motd_preserve "$file"; return 0
+        fi
+        printf -v disabled '%o' "$((8#$original & 0666))"
+        if [[ $mode != "$disabled" ]] || ! motd_matches "$record" "$original $sig"; then
+            motd_preserve "$file"; return 0
+        fi
+        [[ $1 == restore ]] || return 0
+        chmod "$original" -- "$file" || { warn '恢复 10-uname 失败'; return 1; }
+        motd_changed=1
+        rm -- "$record" || { warn "请检查残留记录 $record"; return 1; }
+    elif [[ $1 == hide ]]; then
+        [[ $mode =~ ^[0-7]{1,3}$ ]] || { motd_preserve "$file"; return 0; }
+        (( 8#$mode & 0111 )) || return 0
+        printf -v disabled '%o' "$((8#$mode & 0666))"
+        motd_save "$record" "$mode ${sig%:*}:$disabled" || { warn '记录 10-uname 权限失败'; return 1; }
+        if ! chmod "$disabled" -- "$file"; then
+            rm -f -- "$record"
+            warn '停用 10-uname 失败'; return 1
+        fi
+        motd_changed=1
+        ok "已停用 $file"
+    else
+        info " 没有停用记录，已保留 $file 的权限。"
+    fi
+}
+
 # Debian 默认会在登录时打印 uname 一行（10-uname）和 /etc/motd 里的免责声明
 motd_hide_default() {
-    local done=0 tmp
-    if [[ -L $MOTD_FILE || -L $MOTD_BACKUP ]]; then
-        warn "登录信息或备份为符号链接，请手动处理。"; return 1
+    local tmp motd_changed=0
+    LT_LOG_RESULT=''
+    motd_state_ready || return 1
+    if [[ -L $MOTD_FILE || -L $MOTD_BACKUP ]] ||
+        { [[ -e $MOTD_FILE ]] && ! motd_regular "$MOTD_FILE"; } ||
+        { [[ -e $MOTD_BACKUP ]] && ! motd_regular "$MOTD_BACKUP"; }; then
+        warn "登录信息或备份不是独立普通文件，请手动处理。"; return 1
     fi
     if [[ -s $MOTD_FILE ]]; then
         [[ -f $MOTD_FILE ]] || { warn "$MOTD_FILE 不是普通文件"; return 1; }
@@ -1208,14 +1492,10 @@ motd_hide_default() {
         fi
         : > "$MOTD_FILE" || { warn "清空 $MOTD_FILE 失败"; return 1; }
         ok "已清空 $MOTD_FILE（原内容备份在 $MOTD_BACKUP）"
-        done=1
+        motd_changed=1
     fi
-    if [[ -f $MOTD_DIR/10-uname && -x $MOTD_DIR/10-uname ]]; then
-        chmod -x "$MOTD_DIR/10-uname" || { warn "停用 10-uname 失败"; return 1; }
-        ok "已停用 $MOTD_DIR/10-uname"
-        done=1
-    fi
-    (( done )) || info " 默认内容已经是隐藏状态，不需要修改。"
+    motd_uname hide || return 1
+    motd_finish ''
 }
 
 motd_preview() {
@@ -1228,25 +1508,30 @@ motd_preview() {
 }
 
 motd_uninstall() {
-    ask_yn "删除本工具安装的 logo 和系统信息面板，并恢复 Debian 默认内容？" n || return
+    local motd_changed=0
+    LT_LOG_RESULT=''
+    ask_yn "删除本工具安装的 logo 和系统信息面板，并恢复 Debian 默认内容？" n || { LT_LOG_RESULT=cancelled; return 1; }
+    motd_state_ready || return 1
     if [[ -e $MOTD_BACKUP || -L $MOTD_BACKUP ]]; then
-        if [[ ! -f $MOTD_BACKUP || -L $MOTD_BACKUP || -L $MOTD_FILE || -s $MOTD_FILE ]]; then
+        if ! motd_regular "$MOTD_BACKUP" || [[ -L $MOTD_FILE || -s $MOTD_FILE ]] ||
+            { [[ -e $MOTD_FILE ]] && ! motd_regular "$MOTD_FILE"; }; then
             warn "备份异常或登录信息已更改，请手动检查 $MOTD_FILE 和 $MOTD_BACKUP，已取消卸载。"
             return 1
         fi
         mv -fT -- "$MOTD_BACKUP" "$MOTD_FILE" || { warn "恢复登录信息失败"; return 1; }
+        motd_changed=1
     fi
-    remove_logos || return 1
-    rm -f -- "$MOTD_DIR/25-sysinfo" || return 1
-    if [[ -f $MOTD_DIR/10-uname ]]; then chmod +x "$MOTD_DIR/10-uname" || return 1; fi
-    ok "已卸载登录面板"
+    motd_uname restore || return 1
+    motd_remove_files '' "$MOTD_DIR"/20-[Dd][Ss][Hh]{,-32,-mono,-mono-32} "$MOTD_DIR/25-sysinfo" || return 1
+    motd_finish '已卸载登录面板'
 }
 
 do_motd() {
     local last=1
     while true; do
         menu_reset
-        badge "$(status_motd)" $(( UI_W - 8 ))
+        status_motd
+        badge "$MENU_STATUS" $(( UI_W - 8 ))
         MENU_HEADER=(" ${DIM}当前$NC  $BADGE" " ${DIM}目录$NC  $MOTD_DIR")
         menu_item 1 '更换登录标志' 'info|4 种样式' '选择彩色或单色标志，可预览后再安装。' '' '可先预览'
         menu_item 2 '安装系统信息面板' '' '显示负载、内存、磁盘、连接、流量和最近登录。' '安装信息面板' '显示资源和登录信息'
@@ -1259,10 +1544,10 @@ do_motd() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) motd_install_logo ;;
-            2) page "登录面板 $G_ARROW 系统信息面板"; motd_install_sysinfo; pause ;;
-            3) page "登录面板 $G_ARROW 隐藏默认内容"; motd_hide_default; pause ;;
+            2) page "登录面板 $G_ARROW 系统信息面板"; lt_run motd.sysinfo motd_install_sysinfo; pause ;;
+            3) page "登录面板 $G_ARROW 隐藏默认内容"; lt_run motd.hide motd_hide_default; pause ;;
             4) page "登录面板 $G_ARROW 预览"; motd_preview; pause ;;
-            5) page "登录面板 $G_ARROW 卸载"; motd_uninstall; pause ;;
+            5) page "登录面板 $G_ARROW 卸载"; lt_run motd.uninstall motd_uninstall; pause ;;
             *) return ;;
         esac
     done
@@ -1343,9 +1628,11 @@ do_tcpquality() {
     menu_item 4 '全部测试' 'info|耗时较长' '运行所有测试，参数 --all。' '' '参数 --all'
     menu_item 5 '在本机运行' 'warn|可能安装依赖' '跳过临时系统，直接在本机测试，参数 --no-rootfs。' '' '直接在本机测试'
     preset_menu "$crumb" "常用参数：-v4、--intl、--all、--no-rootfs、--help（查看全部）" || return 0
-    path=$(fetch_remote runTcpQuality.sh "$TCPQUALITY_URL") || { pause; return; }
+    lt_log_begin network.tcpquality
+    path=$(fetch_remote runTcpQuality.sh "$TCPQUALITY_URL") || { lt_log_finish "$?"; pause; return; }
     run_remote "$path" "${ARGS[@]}"
     rc=$?
+    lt_log_finish "$rc"
     case $rc in
         0)   ok "TcpQuality 执行完毕" ;;
         130) warn "已中断（Ctrl-C）" ;;
@@ -1371,10 +1658,13 @@ do_nodequality() {
         pause; return
     fi
     ask_yn "允许将本机 IP 和测试结果上传到 nodequality.com 吗？" n || return 0
-    path=$(fetch_remote NodeQuality.sh "$NODEQUALITY_URL") || { pause; return; }
+    lt_log_begin network.nodequality
+    path=$(fetch_remote NodeQuality.sh "$NODEQUALITY_URL") || { lt_log_finish "$?"; pause; return; }
     # -d：工作目录放在 /root，而不是打开菜单时所在的目录
     run_remote "$path" -d /root "${ARGS[@]}"
     rc=$?
+    LT_LOG_RESULT=finished
+    lt_log_finish "$rc"
     # NodeQuality 的清理函数最后写死了 exit 1，成功也返回 1，不能按退出码判断
     info " NodeQuality 已结束，退出码 $rc。请查看上方输出确认是否生成结果链接。"
     if compgen -G '/root/.nodequality*' >/dev/null; then
@@ -1395,9 +1685,11 @@ do_regioncheck() {
     menu_item 3 '只测 IPv6' '' '只通过 IPv6 检查服务，参数 -M 6。' '' '参数 -M 6'
     menu_item 4 '英文输出' '' '以英文显示结果，参数 -E。' '' '参数 -E'
     preset_menu "$crumb" "常用参数：-M 4、-M 6、-E（英文）、-I <网卡>、-P <代理地址>" || return 0
-    path=$(fetch_remote RegionRestrictionCheck.sh "$REGIONCHECK_URL") || { pause; return; }
+    lt_log_begin network.regioncheck
+    path=$(fetch_remote RegionRestrictionCheck.sh "$REGIONCHECK_URL") || { lt_log_finish "$?"; pause; return; }
     run_remote "$path" "${ARGS[@]}"
     rc=$?
+    lt_log_finish "$rc"
     case $rc in
         0)   ok "流媒体解锁检测执行完毕" ;;
         130) warn "已中断（Ctrl-C）" ;;
@@ -1685,12 +1977,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -1757,7 +2108,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -1832,10 +2185,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -1886,9 +2241,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -1984,8 +2355,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -1994,10 +2367,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -2043,7 +2417,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -2207,12 +2581,13 @@ is_on() {
 #   6.1.0-21-amd64 / 6.1.0-21-cloud-amd64 -> 6.1.0-21      （Debian 12）
 #   6.12.38+deb13-amd64                   -> 6.12.38+deb13 （Debian 13）
 kernel_abi() {
-    [[ $1 =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9]+)?(\+[A-Za-z0-9.~]+)?) ]] && printf '%s' "${BASH_REMATCH[1]}"
+    [[ ${1%%:*} =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9]+)?(\+[A-Za-z0-9.~]+)?)(-|$) ]] && printf '%s' "${BASH_REMATCH[1]}"
 }
 
 KERNEL_PURGE=(); KERNEL_KEEP=()
 scan_kernels() {
     local title="旧内核"
+    KERNEL_KEEP=(); KERNEL_PURGE=()
     if (( IS_CONTAINER )); then
         add_item kernels "$title" "容器内不涉及内核" 0 0 ""
         return
@@ -2222,11 +2597,11 @@ scan_kernels() {
     running_abi=$(kernel_abi "$RUNNING_KERNEL") || running_abi=''
     # 只查询一次，避免分别匹配时因未安装 headers 把查询错误与无结果混淆。
     packages=$(dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package} ${Version}\n' |
-        awk '$1 ~ /^(ii|rc)$/ && $2 ~ /^linux-(image|headers)-[0-9]/ { print $1, $2, $3 }') || return 1
+        awk '$1 ~ /^(ii|hi|rc)$/ && $2 ~ /^linux-(image|headers)-[0-9]/ { print $1, $2, $3 }') || return 1
 
     while read -r status pkg ver; do
-        [[ $status == ii && $pkg == linux-image-* ]] || continue
-        [[ -n $running_abi && $(kernel_abi "${pkg#linux-image-}") == "$running_abi" ]] && found=1
+        [[ $status != rc && $pkg == linux-image-* ]] || continue
+        [[ -n $running_abi && ${pkg%%:*} == "linux-image-$RUNNING_KERNEL" ]] && found=1
         if [[ -z $newest_ver ]] || dpkg --compare-versions "$ver" gt "$newest_ver"; then
             newest_pkg=$pkg; newest_ver=$ver
         elif (( $? != 1 )); then
@@ -2239,14 +2614,13 @@ scan_kernels() {
         add_item kernels "$title" "运行中的内核不是通过 apt 安装的，为安全起见跳过" 0 0 ""
         return
     fi
-    newest_abi=$(kernel_abi "${newest_pkg#linux-image-}")
+    newest_abi=$(kernel_abi "${newest_pkg#linux-image-}") || return 1
 
     # 同时处理只剩配置文件（rc 状态）的旧内核包
     while read -r status pkg ver; do
-        abi=$(kernel_abi "${pkg#linux-*-}")
-        [[ -n $abi ]] || continue        # linux-image-amd64 等元包不带版本号，永远不动
-        if [[ $abi == "$running_abi" || $abi == "$newest_abi" ]]; then
-            [[ $status == ii ]] && KERNEL_KEEP+=("$pkg")
+        abi=$(kernel_abi "${pkg#linux-*-}") || continue
+        if [[ $status == hi || $abi == "$running_abi" || $abi == "$newest_abi" ]]; then
+            KERNEL_KEEP+=("$pkg")
         else
             KERNEL_PURGE+=("$pkg")
         fi
@@ -2261,9 +2635,27 @@ scan_kernels() {
     fi
 }
 
+# 保留项按包名保护所有架构。只有明确列出的旧内核允许删除，不能靠去掉架构扩大范围。
+kernel_removal_safe() {
+    local p=$1 keep
+    [[ $p =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || return 1
+    for keep in "${KERNEL_KEEP[@]}"; do
+        [[ ${p%%:*} != "${keep%%:*}" ]] || return 1
+    done
+    case ${p%%:*} in
+        linux-image-[0-9]*|linux-headers-[0-9]*)
+            (( ! IS_CONTAINER && ${#KERNEL_KEEP[@]} )) && in_list "$p" "${KERNEL_PURGE[@]}" ;;
+        linux-image*|linux-headers*|linux-modules*|linux-base|linux-signed-*|linux-kbuild-*|linux-xanmod*)
+            return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 step_kernels() {
-    local sim p extra=()
-    if ! sim=$(LC_ALL=C apt-get -s purge "${KERNEL_PURGE[@]}" 2>&1); then
+    local sim p extra=() removed=0
+    local args=(purge -y "${KERNEL_PURGE[@]}")
+    if (( ! ${#KERNEL_PURGE[@]} )); then STEP_SKIPPED=1; return 0; fi
+    if ! sim=$(LC_ALL=C apt-get -s "${args[@]}" -o DPkg::Lock::Timeout=120 2>&1); then
         warn "apt 模拟删除失败，跳过内核清理："
         printf '%s\n' "$sim" | tail -n 3 >&2
         return 1
@@ -2271,26 +2663,29 @@ step_kernels() {
     local action rest
     while read -r action p rest; do
         [[ $action == Purg || $action == Remv ]] || continue
-        in_list "$p" "${KERNEL_PURGE[@]}" || extra+=("$p")
+        if ! kernel_removal_safe "$p"; then
+            warn "无法安全删除 $p，已放弃内核清理。"
+            return 1
+        fi
+        if in_list "$p" "${KERNEL_PURGE[@]}"; then
+            removed=1
+        else
+            extra+=("$p")
+        fi
     done <<<"$sim"
+    if (( ! removed )); then STEP_SKIPPED=1; return 0; fi
 
     if (( ${#extra[@]} )); then
-        for p in "${extra[@]}"; do
-            if in_list "$p" "${KERNEL_KEEP[@]}"; then
-                warn "apt 会连带删除需要保留的 $p，已放弃内核清理。"
-                return 1
-            fi
-        done
         warn "apt 表示还会连带删除以下软件包："
         printf '      %s\n' "${extra[@]}" >&2
         if (( ASSUME_YES )); then
             warn "自动模式不允许连带删除，已跳过内核清理。"
             return 1
         fi
-        ask_yn "仍然继续吗？" n || { STEP_SKIPPED=1; return 0; }
+        ask_yn "仍然继续吗？" n || { STEP_SKIPPED=1; LT_LOG_RESULT=cancelled; return 0; }
     fi
 
-    run apt_get purge -y "${KERNEL_PURGE[@]}" || return 1
+    run apt_get "${args[@]}" || return 1
     if command -v update-grub >/dev/null 2>&1; then
         run update-grub || return 1
     fi
@@ -2300,19 +2695,59 @@ step_kernels() {
 # ---- 2. 不再需要的依赖包 -----------------------------------------------------
 ORPHANS=()
 scan_orphans() {
-    local p simulation action rest
-    simulation=$(LC_ALL=C apt-get -s autoremove --purge) || return 1
+    local p simulation action rest plan=() deps=() kernel=''
+    local -A approved=()
+    if [[ ${1:-} == recheck ]]; then
+        # 软件包多时也只遍历一次已确认清单，架构后缀属于完整包名。
+        for p in "${ORPHANS[@]}"; do approved["$p"]=1; done
+    else
+        ORPHANS=()
+    fi
+    if ! simulation=$(LC_ALL=C apt-get -s autoremove --purge -y -o DPkg::Lock::Timeout=120); then
+        warn "apt 模拟清理依赖失败。"
+        return 1
+    fi
     while read -r action p rest; do
-        [[ $action == Purg || $action == Remv ]] && ORPHANS+=("$p")
+        [[ $action == Purg || $action == Remv ]] || continue
+        if ! kernel_removal_safe "$p"; then
+            warn "无法安全删除 $p，已放弃依赖清理。"
+            return 1
+        fi
+        if [[ ${1:-} == recheck && -z ${approved[$p]:-} ]]; then
+            warn "apt 新增了未经确认的删除项 $p，请重新扫描。"
+            return 1
+        fi
+        plan+=("$p")
+        case $p in
+            linux-image-*|linux-headers-*) kernel=$p ;;
+            *) deps+=("$p") ;;
+        esac
     done <<<"$simulation"
+
+    if [[ ${1:-} == recheck ]]; then
+        # 先查完整份清单，避免旧内核掩盖后面的新增项。只有内核步骤能删除旧内核。
+        if [[ -n $kernel ]]; then
+            warn "依赖清理仍会删除 $kernel，已跳过本次 autoremove。"
+            STEP_SKIPPED=1
+        elif (( ! ${#plan[@]} )); then
+            STEP_SKIPPED=1
+        fi
+        return 0
+    fi
+    ORPHANS=("${plan[@]}")
     if (( ${#ORPHANS[@]} )); then
-        add_item orphans "不再需要的依赖包" "${#ORPHANS[@]} 个，约 $(human_kb "$(pkgs_kb "${ORPHANS[@]}")")" 1 1 \
-            "可能一并删除部分旧内核。执行 apt-get autoremove --purge"
+        local note='复核时含旧内核或头文件则跳过整次依赖清理。'
+        [[ -z $kernel ]] || note+="扫描发现 $kernel。"
+        add_item orphans "不再需要的依赖包" "普通依赖 ${#deps[@]} 个，约 $(human_kb "$(pkgs_kb "${deps[@]}")")" 1 1 "$note"
     else
         add_item orphans "不再需要的依赖包" "没有" 0 0 ""
     fi
 }
-step_orphans() { run apt_get autoremove --purge -y; }
+step_orphans() {
+    scan_orphans recheck || return 1
+    if (( STEP_SKIPPED )); then return 0; fi
+    run apt_get autoremove --purge -y
+}
 
 # ---- 3. APT 下载缓存 ---------------------------------------------------------
 scan_aptcache() {
@@ -2349,7 +2784,7 @@ step_journal() {
 
 # ---- 5. 已轮转的旧日志 -------------------------------------------------------
 # syslog.1、*.log.2.gz 之类 logrotate 留下的历史文件；不碰 /var/log/journal
-ROTATED_FIND=(/var/log -xdev -path /var/log/journal -prune -o -type f
+ROTATED_FIND=(/var/log -xdev '(' -path /var/log/journal -o -path "$LT_LOG_DIR" ')' -prune -o -type f
     '(' -name '*.gz' -o -name '*.xz' -o -name '*.zst' -o -name '*.old' -o -regex '.*\.[0-9]+' ')')
 scan_rotated() {
     local kb
@@ -2363,7 +2798,7 @@ scan_rotated() {
 step_rotated() { run find "${ROTATED_FIND[@]}" -exec rm -f -- {} +; }
 
 # ---- 6. 截断当前日志 ---------------------------------------------------------
-ACTIVE_LOG_FIND=(/var/log -xdev -path /var/log/journal -prune -o -type f -size +0
+ACTIVE_LOG_FIND=(/var/log -xdev '(' -path /var/log/journal -o -path "$LT_LOG_DIR" ')' -prune -o -type f -size +0
     '(' -name '*.log' -o -name syslog -o -name messages -o -name debug ')')
 scan_truncate() {
     local kb
@@ -2535,7 +2970,7 @@ check_build() {
                 journal) detail="占用${detail#当前占用}"; brief=$detail ;;
             esac
             case ${ITEM_ID[i]} in
-                orphans)   level=warn; brief='可能连带删除旧内核' ;;
+                orphans)   level=warn; brief='含旧内核或头文件则跳过' ;;
                 truncate) level=danger; brief="清零 ${brief#约 }" ;;
                 tmp)       level=warn; brief='可能误删在用文件' ;;
                 docker)    level=warn; brief='删除已停止的容器' ;;
@@ -2733,7 +3168,7 @@ show_plan() {
                 fi ;;
             truncate) extra='保留文件，清空后丢失排障记录' ;;
             usercache) extra='缓存需重建，下次使用会变慢' ;;
-            orphans) extra='可能一并删除部分旧内核' ;;
+            orphans) extra=${ITEM_NOTE[i]} ;;
             tmp)
                 extra='/tmp、/var/tmp，无法识别所有在用文件。'
                 if [[ $TMP_POLICY == system ]]; then
@@ -2759,7 +3194,14 @@ run_step() {
     local title=$1 fn=$2
     STEP_SKIPPED=0
     printf '\n %s%s%s %s%s%s\n' "$CYAN" "$G_SEL" "$NC" "$BOLD" "$title" "$NC"
-    if ! "$fn"; then
+    local rc=0
+    if (( ! DRY_RUN )); then lt_log_begin "clear.${fn#step_}"; fi
+    "$fn" || rc=$?
+    if (( ! DRY_RUN )); then
+        if (( STEP_SKIPPED && ! rc )) && [[ -z $LT_LOG_RESULT ]]; then LT_LOG_RESULT=skipped; fi
+        lt_log_finish "$rc"
+    fi
+    if (( rc )); then
         warn "「$title」失败，请检查上方错误。"
         return 1
     fi
@@ -2831,6 +3273,7 @@ main() {
     (( failed == 0 ))
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -3114,12 +3557,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -3186,7 +3688,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -3261,10 +3765,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -3315,9 +3821,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -3413,8 +3935,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -3423,10 +3947,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -3472,7 +3997,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -3764,7 +4289,7 @@ fix_kernel() {
         meta="linux-image-$arch"
         [[ $KREL == *-cloud-* ]] && meta="linux-image-cloud-$arch"
         warn "没有安装内核元包，内核不会随 apt upgrade 自动更新。"
-        ask_yn "安装 $meta（以后内核会跟着系统更新）吗？" y || return 1
+        ask_yn "安装 $meta（以后内核会跟着系统更新）吗？" y || { LT_LOG_RESULT=cancelled; return 1; }
         apt_get install -y "$meta" || { warn "安装 $meta 失败"; return 1; }
     fi
 
@@ -3779,7 +4304,7 @@ fix_kernel() {
         if ask_yn "现在重启吗？" n; then
             step "系统将在 5 秒后重启 ..."
             sleep 5
-            systemctl reboot
+            systemctl reboot || { warn "重启请求失败，请手动检查。"; return 1; }
         fi
         return 0
     fi
@@ -3802,7 +4327,7 @@ fix_kernel() {
 apply_mitigation() {
     local nft migrate
     if ! command -v nft >/dev/null 2>&1; then
-        ask_yn "临时缓解需要 nftables，现在安装吗？" y || return 1
+        ask_yn "临时缓解需要 nftables，现在安装吗？" y || { LT_LOG_RESULT=cancelled; return 1; }
         { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y nftables; } || { warn "安装 nftables 失败"; return 1; }
     fi
     nft=$(command -v nft)
@@ -3881,7 +4406,7 @@ migrate_record_valid() {
 }
 
 remove_mitigation() {
-    local tables restore=0
+    local tables restore=0 removed=0
     if [[ -f $SYSCTL_FILE ]] && ask_yn "恢复 tcp_migrate_req 为原值并删除 $SYSCTL_FILE 吗？" n; then
         migrate_record_valid || return 1
         sysctl -q -w net.ipv4.tcp_migrate_req=1 || { warn "请求迁移恢复失败，保留配置。"; return 1; }
@@ -3895,20 +4420,27 @@ remove_mitigation() {
         tables=$(nft list tables ip) || { warn "无法核对 nftables，保留配置。"; return 1; }
         if grep -Fxq "table ip $NFT_TABLE" <<<"$tables"; then
             nft delete table ip "$NFT_TABLE" || { warn "删除规则失败，保留配置。"; return 1; }
+            removed=1
         fi
     fi
     if [[ -f $UNIT_FILE || -f $NFT_FILE ]]; then
         if [[ -f $UNIT_FILE ]]; then remove_unit || return 1; fi
         rm -f -- "$NFT_FILE" || return 1
         rmdir --ignore-fail-on-non-empty "$(dirname "$NFT_FILE")" 2>/dev/null || true
+        removed=1
     fi
     if (( restore )); then
         rm -f -- "$SYSCTL_FILE" || return 1
         ok "已恢复 tcp_migrate_req = 1。"
     elif [[ -f $SYSCTL_FILE ]]; then
+        if (( removed )); then LT_LOG_RESULT=partial; else LT_LOG_RESULT=cancelled; fi
         info " 保留请求迁移设置 $SYSCTL_FILE。"
+    elif (( ! removed )); then
+        LT_LOG_RESULT=skipped
+        info " 没有可移除的临时缓解。"
     fi
-    ok "已完成 nftables 临时缓解清理。"
+    if (( removed )); then ok "已完成 nftables 临时缓解清理。"; fi
+    return 0
 }
 
 # -----------------------------------------------------------------------------
@@ -3955,11 +4487,11 @@ menu() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) clear_screen; show_check ;;
-            2) page "$crumb $G_ARROW 升级内核"; fix_kernel ;;
-            3) page "$crumb $G_ARROW 临时缓解"; apply_mitigation ;;
+            2) page "$crumb $G_ARROW 升级内核"; lt_run cve98432.upgrade fix_kernel ;;
+            3) page "$crumb $G_ARROW 临时缓解"; lt_run cve98432.mitigate apply_mitigation ;;
             4)
                 page "$crumb $G_ARROW 移除临时缓解"
-                ask_yn "移除临时缓解吗？（内核还没修复时不建议）" n && { printf '\n'; remove_mitigation; } ;;
+                ask_yn "移除临时缓解吗？（内核还没修复时不建议）" n && { printf '\n'; lt_run cve98432.restore remove_mitigation; } ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -3968,11 +4500,12 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --check) action=check ;;
         --fix)   action=fix ;;
         -h|--help) usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     detect_env
@@ -3985,7 +4518,7 @@ main() {
         fix)
             [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
             ASSUME_YES=1
-            fix_kernel
+            lt_run cve98432.upgrade fix_kernel
             exit $? ;;
         '')
             [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
@@ -3994,6 +4527,7 @@ main() {
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -4283,12 +4817,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -4355,7 +4948,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -4430,10 +5025,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -4484,9 +5081,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -4582,8 +5195,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -4592,10 +5207,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -4641,7 +5257,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -5029,7 +5645,7 @@ fix_kernel() {
         meta="linux-image-$arch"
         [[ $KREL == *-cloud-* ]] && meta="linux-image-cloud-$arch"
         warn "没有安装内核元包，内核不会随 apt upgrade 自动更新。"
-        ask_yn "安装 $meta（以后内核会跟着系统更新）吗？" y || return 1
+        ask_yn "安装 $meta（以后内核会跟着系统更新）吗？" y || { LT_LOG_RESULT=cancelled; return 1; }
         apt_get install -y "$meta" || { warn "安装 $meta 失败"; return 1; }
     fi
 
@@ -5052,7 +5668,7 @@ fix_kernel() {
         if ask_yn "现在重启吗？" n; then
             step "系统将在 5 秒后重启 ..."
             sleep 5
-            systemctl reboot
+            systemctl reboot || { warn "重启请求失败，请手动检查。"; return 1; }
         fi
         return 0
     fi
@@ -5095,7 +5711,7 @@ apply_syncookies() {
     warn "关闭后，遇到 SYN flood 时内核不再用 SYN cookie 兜底，半连接队列满了就直接丢弃新连接。"
     info "   ${DIM}它只挡住已公开的触发路径（用 SYN cookie 重建 request socket），漏洞本身还在。$NC"
     printf '\n'
-    ask_yn "关闭 SYN cookie（net.ipv4.tcp_syncookies = 0）吗？" y || return 1
+    ask_yn "关闭 SYN cookie（net.ipv4.tcp_syncookies = 0）吗？" y || { LT_LOG_RESULT=cancelled; return 1; }
 
     # 原值记在文件里，移除时恢复；重复应用时沿用第一次记下的
     if [[ -e $SYSCTL_FILE ]]; then
@@ -5182,7 +5798,7 @@ apply_rxq() {
         return
     fi
     if ! command -v ethtool >/dev/null 2>&1; then
-        ask_yn "修改接收队列需要 ethtool，现在安装吗？" y || return 1
+        ask_yn "修改接收队列需要 ethtool，现在安装吗？" y || { LT_LOG_RESULT=cancelled; return 1; }
         { apt_get -o APT::Update::Error-Mode=any update -qq && apt_get install -y ethtool; } || { warn "安装 ethtool 失败"; return 1; }
     fi
     ethtool_bin=$(command -v ethtool)
@@ -5229,7 +5845,8 @@ set -e
     script+="echo 0 > /proc/sys/net/core/rps_sock_flow_entries"$'\n'
 
     if (( ! ${#plan[@]} )); then
-        info " 网卡已经是单接收队列，也没开 RPS / RFS，不需要修改。"
+        LT_LOG_RESULT=skipped
+        info " 没有可执行的队列调整，已跳过。"
         return 0
     fi
     info " 将要修改："
@@ -5237,7 +5854,7 @@ set -e
     printf '\n'
     warn "修改队列数时，部分网卡驱动会重置网卡，SSH 可能断开几秒。物理机请先确认有控制台可用。"
     warn "所有收包都由一个 CPU 处理，流量大的机器会损失吞吐。"
-    ask_yn "继续吗？" n || return 1
+    ask_yn "继续吗？" n || { LT_LOG_RESULT=cancelled; return 1; }
 
     install -d -m 755 "$STATE_DIR" || return 1
     save_config "$RXQ_SCRIPT" 755 <<<"$script" || return 1
@@ -5303,16 +5920,35 @@ remove_rxq() {
 }
 
 remove_mitigation() {
-    local any=0
+    local restored=0 declined=0
     if [[ -f $SYSCTL_FILE ]]; then
-        any=1
-        if ask_yn "恢复 SYN cookie 吗？" y; then remove_syncookies || return 1; fi
+        if ask_yn "恢复 SYN cookie 吗？" y; then
+            remove_syncookies || return 1
+            restored=1
+        else
+            declined=1
+        fi
     fi
     if [[ -f $RXQ_STATE ]]; then
-        any=1
-        if ask_yn "恢复原来的接收队列和 RPS / RFS 设置吗？" y; then remove_rxq || return 1; fi
+        if ask_yn "恢复原来的接收队列和 RPS / RFS 设置吗？" y; then
+            remove_rxq || return 1
+            restored=1
+        else
+            declined=1
+        fi
     fi
-    (( any )) || info " 没有应用过临时缓解。"
+    # 先处理实际失败，再区分没有记录、全部拒绝和仅恢复部分设置。
+    if (( ! restored && ! declined )); then
+        LT_LOG_RESULT=skipped
+        info " 没有应用过临时缓解。"
+    elif (( ! restored )); then
+        LT_LOG_RESULT=cancelled
+        info " 已取消恢复，保留所有设置。"
+    elif (( declined )); then
+        LT_LOG_RESULT=partial
+        info " 只恢复了确认的设置，其余记录保留。"
+    fi
+    return 0
 }
 
 # -----------------------------------------------------------------------------
@@ -5366,10 +6002,10 @@ menu() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) clear_screen; show_check ;;
-            2) page "$crumb $G_ARROW 升级内核"; fix_kernel ;;
-            3) page "$crumb $G_ARROW 关闭 SYN cookie"; apply_syncookies ;;
-            4) page "$crumb $G_ARROW 单接收队列"; apply_rxq ;;
-            5) page "$crumb $G_ARROW 移除临时缓解"; remove_mitigation ;;
+            2) page "$crumb $G_ARROW 升级内核"; lt_run cve99288.upgrade fix_kernel ;;
+            3) page "$crumb $G_ARROW 关闭 SYN cookie"; lt_run cve99288.syncookies apply_syncookies ;;
+            4) page "$crumb $G_ARROW 单接收队列"; lt_run cve99288.rxq apply_rxq ;;
+            5) page "$crumb $G_ARROW 移除临时缓解"; lt_run cve99288.restore remove_mitigation ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -5378,11 +6014,12 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --check) action=check ;;
         --fix)   action=fix ;;
         -h|--help) usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     detect_env
@@ -5395,7 +6032,7 @@ main() {
         fix)
             [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
             ASSUME_YES=1
-            fix_kernel
+            lt_run cve99288.upgrade fix_kernel
             exit $? ;;
         '')
             [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
@@ -5404,6 +6041,7 @@ main() {
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -5689,12 +6327,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -5761,7 +6458,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -5836,10 +6535,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -5890,9 +6591,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -5988,8 +6705,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -5998,10 +6717,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -6047,7 +6767,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -6131,7 +6851,7 @@ install_docker() {
     [[ -z $ctr && -f /proc/user_beancounters ]] && ctr=openvz
     if [[ -n $ctr ]]; then
         warn "当前在容器（$ctr）里。LXC 需要在宿主机上开启 nesting 才能运行 Docker，OpenVZ 通常无法运行。"
-        ask_yn "仍要继续吗？" n || return 1
+        ask_yn "仍要继续吗？" n || { LT_LOG_RESULT=cancelled; return 1; }
     fi
 
     # ---- 冲突的软件包 -------------------------------------------------------
@@ -6141,7 +6861,7 @@ install_docker() {
     if (( ${#conflicts[@]} )); then
         warn "以下软件包与 Docker 官方版冲突，需要先卸载：${conflicts[*]}"
         info " /var/lib/docker 里的镜像、容器和数据卷会保留，但用旧版跑着的容器会停止。"
-        ask_yn "卸载这些软件包并继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+        ask_yn "卸载这些软件包并继续吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
     fi
 
     # ---- 依赖 ---------------------------------------------------------------
@@ -6341,10 +7061,10 @@ uninstall_docker() {
     removal_units docker.socket docker.service || return 1
     if (( ! ${#installed[@]} )); then
         check_leftovers docker dockerd || return 1
-        ask_yn "未检测到 Docker 软件包，逐项检查上次保留的文件吗？" n || return 0
+        ask_yn "未检测到 Docker 软件包，逐项检查上次保留的文件吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
         leftovers=1
     else
-        ask_yn "卸载 Docker 和 Docker Compose 吗？" n || return 0
+        ask_yn "卸载 Docker 和 Docker Compose 吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
     fi
     for unit in "${units[@]}"; do
         if [[ $unit == docker.service ]]; then
@@ -6354,7 +7074,7 @@ uninstall_docker() {
                     running=$(docker ps -q) || { warn "查询运行中的容器失败"; return 1; }
                     if [[ -n $running ]]; then
                         warn "当前有容器在运行，卸载会把它们停掉。"
-                        ask_yn "仍要继续吗？" n || return 0
+                        ask_yn "仍要继续吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
                     fi ;;
                 inactive|failed) ;;
                 *) warn "Docker 状态不稳定，请稍后重试"; return 1 ;;
@@ -6370,19 +7090,24 @@ uninstall_docker() {
         fi
     fi
     if (( ! leftovers )); then stop_and_remove "${candidates[@]}" || return 1; fi
+    local cleaned=0
     if (( remove_shim )) && { (( ! leftovers )) || ask_yn "删除工具创建的 Compose 兼容命令吗？" n; }; then
         rm -f -- "$COMPOSE_SHIM" || return 1
+        cleaned=1
     fi
     info " 保留可能共用的 containerd 服务、软件包和数据。"
     if ask_yn "永久删除 /var/lib/docker 下的镜像、容器和数据卷吗？" n; then
         rm -rf -- /var/lib/docker || return 1
+        cleaned=1
         ok "已删除 /var/lib/docker"
     fi
     if ask_yn "删除 Docker 的配置（/etc/docker）和 apt 软件源吗？" n; then
         rm -rf -- /etc/docker || return 1
         rm -f -- "$SOURCE_LIST" "$KEYRING" || return 1
+        cleaned=1
     fi
-    if (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
+    if (( leftovers && ! cleaned )); then LT_LOG_RESULT=cancelled; info " 已保留全部残留文件。"
+    elif (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
 }
 
 # -----------------------------------------------------------------------------
@@ -6434,7 +7159,7 @@ interactive_install() {
         *) return 2 ;;
     esac
     page "$crumb"
-    install_docker
+    lt_run docker.install install_docker
 }
 
 menu() {
@@ -6455,7 +7180,7 @@ menu() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) interactive_install; [[ $? == 2 ]] && continue ;;
-            2) page "Docker $G_ARROW 卸载与残留检查"; uninstall_docker ;;
+            2) page "Docker $G_ARROW 卸载与残留检查"; lt_run docker.uninstall uninstall_docker ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -6464,11 +7189,12 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --install)   action=install ;;
         --uninstall) action=uninstall ;;
         -h|--help)   usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
@@ -6477,16 +7203,17 @@ main() {
     case $action in
         install)
             ASSUME_YES=1
-            install_docker ;;
+            lt_run docker.install install_docker ;;
         uninstall)
             (( HAVE_TTY )) || die "卸载需要交互式终端确认。"
-            uninstall_docker ;;
+            lt_run docker.uninstall uninstall_docker ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。非交互安装请加 --install。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -6751,7 +7478,66 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
 
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
+
+(( $# <= 1 )) || die '不接受附加参数，请使用 --help 查看用法。'
 case ${1:-} in
   -h|--help) printf '用法：sudo bash Debian/golong.sh\n可设置 GO_VERSION=1.23.4 指定版本，默认使用最新稳定版。\n'; exit 0 ;;
 esac
@@ -6776,6 +7562,8 @@ ensure_go_profile() {
   rm -f -- "$tmp"
 }
 
+lt_log_begin go.install
+trap 'lt_log_finish "$?"' EXIT
 page "安装 Go 语言"
 
 for cmd in curl tar sha256sum; do
@@ -6806,6 +7594,8 @@ GO_BIN="$INSTALL_DIR/go/bin/go"
 if [ -x "$GO_BIN" ]; then
   current=$("$GO_BIN" version | awk '{print $3}')
   if [ "$current" = "go$GO_VERSION" ]; then
+    # PATH 文件缺失时仍需补建，只有配置也已就绪才记作跳过。
+    if [[ -s $PROFILE_SNIPPET ]]; then LT_LOG_RESULT=skipped; fi
     ensure_go_profile
     ok "已经是 $current，无需安装。"
     exit 0
@@ -6813,7 +7603,7 @@ if [ -x "$GO_BIN" ]; then
   kv 已安装 "$current"; info "$KV"
   kv 目标版本 "go$GO_VERSION"; info "$KV"
   printf '\n'
-  ask_yn "是否替换为 go$GO_VERSION？" n || { info " 保留现有安装，没有做任何修改。"; exit 0; }
+  ask_yn "是否替换为 go$GO_VERSION？" n || { LT_LOG_RESULT=cancelled; info " 保留现有安装，没有做任何修改。"; exit 0; }
 fi
 
 temp_dir=$(mktemp -d "$INSTALL_DIR/.go-install.XXXXXXXX")
@@ -6824,7 +7614,7 @@ cleanup_go() {
     rm -rf -- "$temp_dir"
   fi
 }
-trap cleanup_go EXIT
+trap 'lt_log_finish "$?"; cleanup_go' EXIT
 
 package="go$GO_VERSION.$ARCH.tar.gz"
 url="https://dl.google.com/go/$package"
@@ -7144,6 +7934,64 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # Linux 内核主机名最多 64 字节；分段读取前先检查整个参数，避免漏掉换行后的内容。
 valid_hostname() {
@@ -7265,8 +8113,10 @@ keep_with_cloud_init() {
 
 main() {
     local old new input
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         -h|--help) info "用法: sudo bash ${0##*/} [新主机名]"; exit 0 ;;
+        *) (( $# == 0 )) || valid_hostname "${1,,}" || die "主机名不合法。" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
 
@@ -7297,6 +8147,7 @@ main() {
         exit 0
     fi
 
+    lt_log_begin hostname.sync
     if [[ $new != "$old" ]]; then
         set_hostname "$new" || die "修改主机名失败。"
     fi
@@ -7307,6 +8158,7 @@ main() {
     info "   ${DIM}当前 shell 的提示符要重新登录后才会显示新主机名。$NC"
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -7570,7 +8422,66 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
 
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
+
+(( $# <= 1 )) || die '不接受附加参数，请使用 --help 查看用法。'
 case ${1:-} in
   -h|--help) printf '用法：sudo bash Debian/q.sh\n添加官方软件源，安装或升级 q（DNS 查询工具）。\n'; exit 0 ;;
 esac
@@ -7607,11 +8518,8 @@ create_keyring_dir() {
 # 导入 GPG 密钥
 import_gpg_key() {
   step "下载并验证 GPG 密钥 ..."
-  # 全局变量 + EXIT trap：任何一步失败退出时都能删掉临时文件
+  # 由 main 的 EXIT 处理器统一清理临时文件并记录退出码。
   temp_key=$(mktemp)
-  temp_ring=''
-  temp_list=''
-  trap 'rm -f -- "$temp_key" "$temp_ring" "$temp_list"' EXIT
 
   # 下载密钥并验证状态码
   if ! curl -fsSL "$GPG_KEY_URL" -o "$temp_key"; then
@@ -7665,6 +8573,9 @@ install_package() {
 # 主流程
 main() {
   check_root
+  temp_key='' temp_ring='' temp_list=''
+  lt_log_begin q.install
+  trap 'lt_log_finish "$?"; rm -f -- "$temp_key" "$temp_ring" "$temp_list"' EXIT
   page "安装 q（DNS 查询工具）"
   check_deps
   create_keyring_dir
@@ -7962,12 +8873,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -8034,7 +9004,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -8109,10 +9081,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -8163,9 +9137,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -8261,8 +9251,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -8271,10 +9263,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -8320,7 +9313,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -8594,7 +9587,7 @@ configure() {
     local ib='[]' ci='{}' c
 
     if ! sb_installed; then
-        install_singbox || return 1
+        lt_run singbox.install install_singbox || return 1
     fi
     if ! dpkg --compare-versions "$(sb_version)" ge "$MIN_VERSION" 2>/dev/null; then
         warn "当前 sing-box 版本 $(sb_version) 不支持 AnyTLS（需要 $MIN_VERSION 以上），请先用菜单升级。"
@@ -8673,7 +9666,7 @@ configure() {
     fi
 
     step "暂存并检查配置..."
-    apply_config "$ib" "$ci" "$asni" || { warn "更新失败，请检查配置和服务状态。"; return 1; }
+    lt_run singbox.configure apply_config "$ib" "$ci" "$asni" || { warn "更新失败，请检查配置和服务状态。"; return 1; }
     ok "sing-box 已按新配置启动"
     open_firewall $rp $ap      # 故意不加引号：没配置的协议端口为空，不传
     show_links
@@ -8724,9 +9717,9 @@ manage_service() {
     menu_item 0 "返回"
     menu_run "$crumb" 0 "$def"
     case $MENU_CHOICE in
-        1) page "$crumb"; systemctl enable --now "$SERVICE" && ok "已启动" ;;
-        2) page "$crumb"; systemctl stop "$SERVICE" && ok "已停止" ;;
-        3) page "$crumb"; systemctl restart "$SERVICE" && ok "已重启" ;;
+        1) page "$crumb"; lt_run singbox.start systemctl enable --now "$SERVICE" && ok "已启动" ;;
+        2) page "$crumb"; lt_run singbox.stop systemctl stop "$SERVICE" && ok "已停止" ;;
+        3) page "$crumb"; lt_run singbox.restart systemctl restart "$SERVICE" && ok "已重启" ;;
         *) return 2 ;;
     esac
 }
@@ -8811,20 +9804,24 @@ uninstall() {
     removal_units "$SERVICE" || return 1
     if (( ! ${#installed[@]} )); then
         check_leftovers sing-box || return 1
-        ask_yn "未检测到 sing-box 软件包，逐项检查上次保留的文件吗？" n || return 0
+        ask_yn "未检测到 sing-box 软件包，逐项检查上次保留的文件吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
         leftovers=1
     else
-        ask_yn "卸载 sing-box 吗？" n || return 0
+        ask_yn "卸载 sing-box 吗？" n || { LT_LOG_RESULT=cancelled; return 0; }
         stop_and_remove "${candidates[@]}" || return 1
     fi
+    local cleaned=0
     if ask_yn "同时删除配置、证书和节点信息（$SB_DIR、$INFO_FILE）吗？" n; then
         rm -rf -- "$SB_DIR" || return 1
         rm -f -- "$INFO_FILE" || return 1
+        cleaned=1
     fi
     if ask_yn "同时删除 sing-box 的 apt 软件源吗？" n; then
         rm -f -- "$SOURCE_LIST" "$KEYRING" || return 1
+        cleaned=1
     fi
-    if (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
+    if (( leftovers && ! cleaned )); then LT_LOG_RESULT=cancelled; info " 已保留全部残留文件。"
+    elif (( leftovers )); then ok "残留检查完成"; else ok "卸载完成"; fi
 }
 
 # -----------------------------------------------------------------------------
@@ -8888,8 +9885,8 @@ menu() {
             2) page "sing-box $G_ARROW 节点链接"; show_links ;;
             3) manage_service; [[ $? == 2 ]] && continue ;;
             4) page "sing-box $G_ARROW 状态和日志"; show_logs ;;
-            5) page "sing-box $G_ARROW 安装 / 升级"; install_singbox ;;
-            6) page "sing-box $G_ARROW 卸载与残留检查"; uninstall ;;
+            5) page "sing-box $G_ARROW 安装 / 升级"; lt_run singbox.install install_singbox ;;
+            6) page "sing-box $G_ARROW 卸载与残留检查"; lt_run singbox.uninstall uninstall ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -8898,17 +9895,18 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --install) action=install ;;
         --link)    action=link ;;
         -h|--help) usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
 
     case $action in
-        install) install_singbox ;;
+        install) lt_run singbox.install install_singbox ;;
         link)    show_links ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。"
@@ -8916,6 +9914,7 @@ main() {
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -9192,12 +10191,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -9264,7 +10322,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -9339,10 +10399,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -9393,9 +10455,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -9491,8 +10569,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -9501,10 +10581,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -9550,7 +10631,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -9609,6 +10690,8 @@ keys_of() {
     [[ -n $home ]] || { echo 0; return; }
     files=$(eff authorizedkeysfile)
     [[ -n $files ]] || files=".ssh/authorized_keys .ssh/authorized_keys2"
+    # OpenSSH 的 none 关闭公钥文件查找，不能误把家目录里的同名文件当作登录凭据。
+    [[ $files != none ]] || { echo 0; return; }
     for f in $files; do      # 这里需要按空格拆分，故意不加引号
         f=${f//"%h"/$home}
         f=${f//"%u"/$user}
@@ -9707,7 +10790,7 @@ enable_keyonly() {
 
 # apply_keyonly <root 登录方式：prohibit-password | no | keep>
 apply_keyonly() {
-    local root_mode=$1 me u n total=0 saved='' backup='' tmp
+    local root_mode=$1 me u n total=0 saved='' backup='' tmp need_admin=0 admin=''
     me=$(current_user)
     load_effective
     [[ -n $SSHD_T ]] || { warn "无法读取 sshd 配置（sshd -T 失败），请先修好现有配置。"; return 1; }
@@ -9718,7 +10801,8 @@ apply_keyonly() {
         root_mode=${root_mode/without-password/prohibit-password}
     fi
     case $root_mode in
-        yes|no|prohibit-password|forced-commands-only) ;;
+        no|forced-commands-only) need_admin=1 ;;
+        yes|prohibit-password) ;;
         *) warn "无法确定 root 登录方式，已取消。"; return 1 ;;
     esac
 
@@ -9726,13 +10810,18 @@ apply_keyonly() {
     section "各用户已配置的公钥"
     while read -r u; do
         n=$(keys_of "$u")
-        if [[ $u == root && ($root_mode == no || $root_mode == forced-commands-only) ]]; then
+        if [[ $u == root && $need_admin == 1 ]]; then
             badge "off|$n 把（root 不能登录交互式终端）"
             kv "$u" "$BADGE" 16; info "$KV"
             continue
         fi
         total=$(( total + n ))
         if (( n )); then
+            # -l 指定命令只查询该命令的授权，不启动 shell，也不接受仅有其他命令权限的用户。
+            if (( need_admin )) && [[ -z $admin ]] && command -v sudo >/dev/null &&
+               sudo -n -l -U "$u" -u root /bin/sh >/dev/null 2>&1; then
+                admin=$u
+            fi
             badge "on|$n 把"
         else
             badge "warn|没有公钥，禁止密码后将无法登录"
@@ -9746,16 +10835,24 @@ apply_keyonly() {
         warn "请先用菜单里的「添加公钥」，并确认用密钥能登录。"
         return 1
     fi
+    if (( need_admin )); then
+        if [[ -z $admin ]]; then
+            warn "root 将无法交互登录，未能确认有同一普通用户既有公钥又能通过 sudo 以 root 运行 /bin/sh，已取消。"
+            warn "请检查 sudo 是否可用及其授权，保留当前连接，另开 SSH 会话验证密钥登录和管理权限。"
+            return 1
+        fi
+        warn "请保留当前连接，先另开 SSH 会话用 $admin 验证密钥登录和 sudo 管理权限，确认可用后再继续。"
+    fi
     if [[ ! ($me == root && $root_mode == no) ]] && (( $(keys_of "$me") == 0 )); then
         warn "你当前使用的用户 $me 没有公钥，禁止密码登录后 $me 将无法登录。"
-        ask_yn "仍要继续吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+        ask_yn "仍要继续吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
     fi
     if grep -qsiE '^[[:space:]]*Match[[:space:]]' "$MAIN_CONF" "$CONF_DIR"/*.conf; then
         warn "sshd 配置里有 Match 段，它可能为部分用户或来源重新打开密码登录，请自行检查。"
     fi
 
     printf '\n'
-    ask_yn "确认禁止 SSH 密码登录吗？" n || { info " 已取消，没有做任何修改。"; return 1; }
+    ask_yn "确认禁止 SSH 密码登录吗？" n || { LT_LOG_RESULT=cancelled; info " 已取消，没有做任何修改。"; return 1; }
 
     # 暂存文件不匹配 *.conf，写完并设置权限后再替换。
     mkdir -p -- "$CONF_DIR" || return 1
@@ -9799,9 +10896,9 @@ apply_keyonly() {
     ok "已禁止 SSH 密码登录，现在只能用密钥登录。"
     printf '\n %s%s 不要关闭当前这个 SSH 窗口！%s先另开一个终端测试：\n\n' "$RED$BOLD" "$G_WARN" "$NC"
     info "   1. 用密钥能登录"
-    info "      $CYAN ssh $me@<服务器IP>$NC"
+    info "      $CYAN ssh ${admin:-$me}@<服务器IP>$NC"
     info "   2. 密码会被拒绝，应该提示 Permission denied (publickey)"
-    info "      $CYAN ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password $me@<服务器IP>$NC"
+    info "      $CYAN ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password ${admin:-$me}@<服务器IP>$NC"
     printf '\n'
     info " 如果登不上，在当前窗口（或服务商的 VNC / 控制台）执行下面这行即可恢复："
     info "   $CYAN rm -f $CONF && systemctl reload ssh$NC"
@@ -9809,6 +10906,7 @@ apply_keyonly() {
 
 restore_login() {
     if [[ ! -f $CONF ]]; then
+        LT_LOG_RESULT=skipped
         info " 没有应用过本脚本的配置，无需恢复。"
         return 0
     fi
@@ -9836,47 +10934,108 @@ restore_login() {
 # -----------------------------------------------------------------------------
 # 添加公钥
 # -----------------------------------------------------------------------------
+# 仅在目标用户身份下执行。锁定目录，在同一文件系统暂存并保留原文件用于回滚。
+write_authorized_key() (
+    local home=$1 uid=$2 gid=$3 key work last digest result=added file=authorized_keys
+    umask 077
+    IFS= read -r key || return 1
+    [[ $EUID == "$uid" && $home == /* && ! -L $home ]] || return 1
+    cd -P -- "$home" || return 1
+    [[ $PWD == "${home%/}" && $(stat -c %u:%a .) =~ ^$uid:[0-7]?[0-7][0145][0145]$ ]] || return 1
+    [[ ! -L .ssh ]] || return 1
+    if [[ ! -e .ssh ]]; then
+        mkdir -m 700 -- .ssh || return 1
+    fi
+    [[ -d .ssh && ! -L .ssh ]] && cd -P -- .ssh || return 1
+    [[ $(stat -c %u .) == "$uid" ]] || return 1
+    exec 9<. || return 1
+    flock -xn 9 || return 1
+    chown "$uid:$gid" . && chmod 700 . || return 1
+    [[ $(stat -c %u:%g:%a .) == "$uid:$gid:700" ]] || return 1
+
+    work=$(mktemp -d .keys.XXXXXXXX) || return 1
+    trap 'rm -f -- "$work/new" "$work/old"; rmdir -- "$work"' EXIT
+    [[ ! -L $file ]] || return 1
+    if [[ -e $file ]]; then
+        [[ -f $file && $(stat -c %u:%h "$file") == "$uid:1" ]] || return 1
+        cat -- "$file" > "$work/new" || return 1
+        if grep -Fx -f - -- "$work/new" <<<"$key" >/dev/null; then
+            result=duplicate
+        elif [[ $? != 1 ]]; then
+            return 1
+        fi
+        if [[ $result == added && -s $work/new ]]; then
+            last=$(tail -c 1 -- "$work/new") || return 1
+            if [[ -n $last ]]; then
+                printf '\n' >> "$work/new" || return 1
+            fi
+        fi
+        ln -T -- "$file" "$work/old" || return 1
+    fi
+    if [[ $result == added ]]; then
+        printf '%s\n' "$key" >> "$work/new" || return 1
+    fi
+    chown "$uid:$gid" "$work/new" && chmod 600 "$work/new" || return 1
+    [[ $(stat -c %u:%g:%a:%h "$work/new") == "$uid:$gid:600:1" ]] || return 1
+    grep -Fx -f - -- "$work/new" <<<"$key" >/dev/null || return 1
+    digest=$(sha256sum < "$work/new") || return 1
+    mv -fT -- "$work/new" "$file" || return 1
+    if [[ -f $file && ! -L $file && ! -L $home/.ssh && $home/.ssh -ef . &&
+          $(stat -c %u:%g:%a .) == "$uid:$gid:700" &&
+          $(stat -c %u:%g:%a:%h "$file") == "$uid:$gid:600:1" ]] &&
+       sha256sum -c --status <<<"${digest%% *}  $file" &&
+       grep -Fx -f - -- "$file" <<<"$key" >/dev/null && ssh-keygen -lf "$file" >/dev/null 2>&1; then
+        printf '%s\n' "$result"
+        return 0
+    fi
+    if [[ -e $work/old ]]; then
+        mv -fT -- "$work/old" "$file" || {
+            trap - EXIT
+            printf '恢复失败，请检查 %s/.ssh/%s/old。\n' "$home" "$work" >&2
+        }
+    else
+        rm -f -- "$file"
+    fi
+    return 1
+)
+
 add_key() {
-    local user home group key tmp dir file fp
+    local user home uid gid key entry result
     page "SSH 禁止密码登录 $G_ARROW 添加公钥"
     info " 在你自己的电脑上执行 ${CYAN}ssh-keygen -t ed25519$NC 生成密钥，"
     info " 然后把 .pub 文件里的那一行粘贴到这里。"
     printf '\n'
-    user=$(ask_value "给哪个用户添加" "$(current_user)" '^[a-z_][a-z0-9_.-]*$' '用户名应以小写字母或下划线开头。') || return 2
-    home=$(getent passwd "$user" | cut -d: -f6)
-    [[ -n $home && -d $home ]] || { warn "用户 $user 不存在或没有家目录。"; return 1; }
-    group=$(id -gn "$user")
+    user=$(ask_value "给哪个用户添加" "$(current_user)" '^[a-z_][a-z0-9_.-]*$' '用户名应以小写字母或下划线开头。') || { LT_LOG_RESULT=cancelled; return 2; }
+    entry=$(getent passwd "$user") || { warn "无法读取用户信息。"; return 1; }
+    IFS=: read -r _ _ uid gid _ home _ <<<"$entry"
+    [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ && $home == /* ]] || {
+        warn "用户 $user 的属主、组或家目录无效。"; return 1;
+    }
 
-    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || return 1
+    read_tty " $YELLOW?$NC 公钥（以 ssh-ed25519、ssh-rsa 等开头）: " || { LT_LOG_RESULT=cancelled; return 1; }
     key=$READ_LINE
     printf '\n'
     if [[ $key == -----* ]]; then
         warn "这是私钥！私钥不要发给任何服务器，请粘贴 .pub 文件里的公钥。"
         return 1
     fi
-    tmp=$(mktemp) || return 1
-    printf '%s\n' "$key" > "$tmp"
-    if ! fp=$(ssh-keygen -lf "$tmp" 2>/dev/null); then
-        rm -f -- "$tmp"
+    if [[ -z $key || $key == *$'\n'* ]] || ! ssh-keygen -lf - <<<"$key" >/dev/null 2>&1; then
         warn "这不是有效的公钥，没有添加。"
         return 1
     fi
-    rm -f -- "$tmp"
 
-    dir="$home/.ssh"
-    file="$dir/authorized_keys"
-    # sshd 默认的 StrictModes 要求 .ssh 是 700、authorized_keys 不能被别人写
-    install -d -m 700 -o "$user" -g "$group" "$dir"
-    if [[ -f $file ]] && grep -qxF -- "$key" "$file"; then
-        info " 这把公钥已经在 $file 里了。"
-        return 0
+    # 不让 root 在普通用户可替换的路径上打开文件或修改权限。公钥只通过标准输入传递。
+    if ! result=$(setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+        env -i PATH=/usr/bin:/bin /bin/bash -uo pipefail -c \
+        "$(declare -f write_authorized_key)"$'\nwrite_authorized_key "$@"' bash "$home" "$uid" "$gid" <<<"$key"); then
+        warn "写入或校验公钥失败，请检查家目录、文件类型、属主和权限。"
+        return 1
     fi
-    # 原文件最后一行没有换行时先补上，否则新公钥会接在上一行末尾
-    [[ -s $file && -n $(tail -c 1 "$file") ]] && echo >> "$file"
-    printf '%s\n' "$key" >> "$file"
-    chown "$user:$group" "$file"
-    chmod 600 "$file"
-    ok "已添加到 $file（$(awk '{ print $2, $NF }' <<<"$fp")）"
+    case $result in
+        added) ok "已添加到 $home/.ssh/authorized_keys" ;;
+        duplicate) LT_LOG_RESULT=skipped; info " 这把公钥已经在 $home/.ssh/authorized_keys 里了。" ;;
+        *) warn "无法确认公钥写入结果。"; return 1 ;;
+    esac
 }
 
 # -----------------------------------------------------------------------------
@@ -9903,7 +11062,7 @@ interactive_apply() {
         warn "你现在是用 root 登录的，完全禁止 root 后将不能再用 root 登录。"
         ask_yn "仍要继续吗？" n || return 0
     fi
-    apply_keyonly "$mode"
+    lt_run ssh.keyonly apply_keyonly "$mode"
 }
 
 menu() {
@@ -9929,10 +11088,10 @@ menu() {
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) interactive_apply; [[ $? == 2 ]] && continue ;;
-            2) add_key ;;
+            2) lt_run ssh.add-key add_key ;;
             3)
                 page "SSH 登录方式 $G_ARROW 恢复"
-                ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; restore_login; } ;;
+                ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; lt_run ssh.restore restore_login; } ;;
             *) clear_screen; return 0 ;;
         esac
         pause
@@ -9941,11 +11100,12 @@ menu() {
 
 main() {
     local action=''
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         --status)  action=status ;;
         --restore) action=restore ;;
         -h|--help) usage; exit 0 ;;
-        '') ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
@@ -9953,13 +11113,14 @@ main() {
 
     case $action in
         status)  show_status ;;
-        restore) restore_login ;;
+        restore) lt_run ssh.restore restore_login ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -10234,12 +11395,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -10306,7 +11526,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -10381,10 +11603,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -10435,9 +11659,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -10533,8 +11773,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -10543,10 +11785,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -10592,7 +11835,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -10856,7 +12099,7 @@ stop_swapfile() {
     used=$(( (10#$used + 1048575) / 1048576 ))
     if (( used > 10#$avail )); then
         warn "$SWAPFILE 里有约 $(human_mb "$used") 数据，可用内存只有 $(human_mb "$avail")，关闭可能导致进程被系统杀掉。"
-        ask_yn "仍要关闭吗？" n || return 1
+        ask_yn "仍要关闭吗？" n || { LT_LOG_RESULT=cancelled; return 1; }
     fi
     step "正在关闭 $SWAPFILE（里面的数据会移回内存，可能需要一点时间）..."
     swapoff "$SWAPFILE" || { warn "swapoff 失败。"; return 1; }
@@ -10872,6 +12115,7 @@ remove_swapfile() {
     fstab_has_swapfile || entry_status=$?
     (( entry_status < 2 )) || { warn "无法读取 /etc/fstab。"; return 1; }
     if [[ ! -e $SWAPFILE && $entry_status == 1 ]]; then
+        LT_LOG_RESULT=skipped
         info " 没有 $SWAPFILE，无需删除。其他 swap 未改动。"
         return 0
     fi
@@ -11009,7 +12253,7 @@ interactive_add() {
         ask_yn "创建 $(human_mb "$mb") 的 $SWAPFILE 吗？" y || return 0
     fi
     printf '\n'
-    add_swap "$mb"
+    lt_run swap.add add_swap "$mb"
 }
 
 interactive_remove() {
@@ -11018,7 +12262,7 @@ interactive_remove() {
         ask_yn "删除 $SWAPFILE 吗？（swap 分区和 zram 不受影响）" n || return 0
         printf '\n'
     fi
-    remove_swapfile
+    lt_run swap.remove remove_swapfile
 }
 
 interactive_swappiness() {
@@ -11029,7 +12273,7 @@ interactive_swappiness() {
     printf '\n'
     v=$(ask_value "swappiness" "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)" '^[0-9]+$') || return 2
     printf '\n'
-    set_swappiness "$v"
+    lt_run swap.swappiness set_swappiness "$v"
 }
 
 menu() {
@@ -11066,28 +12310,39 @@ menu() {
 main() {
     local action='' arg='' mb
     case ${1:-} in
-        -a|--add)        action=add; shift; arg="$*" ;;
+        -a|--add)
+            (( $# == 2 || $# == 3 )) || die "请指定一个大小，可另写单位。"
+            arg=$2
+            if (( $# == 3 )); then
+                [[ $3 =~ ^[MmGg][Bb]?$ ]] || die "大小单位不合法。"
+                arg+=" $3"
+            fi
+            mb=$(parse_size "$arg") || die "大小格式不对，例：2G、512M、1024"
+            (( mb >= 64 )) || die "swap 至少要 64M。"
+            action=add ;;
         -r|--remove)     (( $# == 1 )) || die "删除操作不接受附加参数。"; action=remove ;;
-        -s|--swappiness) (( $# == 2 )) || die "请指定一个 swappiness 值。"; action=swappiness; arg=$2 ;;
-        -h|--help)       usage; exit 0 ;;
-        '') ;;
+        -s|--swappiness)
+            (( $# == 2 )) && [[ $2 =~ ^0*[0-9]{1,3}$ ]] && (( 10#$2 <= 100 )) ||
+                die "请指定一个 0 到 100 之间的 swappiness 值。"
+            action=swappiness; arg=$2 ;;
+        -h|--help) (( $# == 1 )) || die "帮助不接受附加参数。"; usage; exit 0 ;;
+        '') (( $# == 0 )) || die "参数不能为空。" ;;
         *) usage >&2; die "未知参数：$1" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
     detect_container
 
     case $action in
-        add)
-            mb=$(parse_size "$arg") || die "大小格式不对：${arg:-（空）}，例：2G、512M、1024"
-            add_swap "$mb" ;;
-        remove)     remove_swapfile ;;
-        swappiness) set_swappiness "$arg" ;;
+        add)        lt_run swap.add add_swap "$mb" ;;
+        remove)     lt_run swap.remove remove_swapfile ;;
+        swappiness) lt_run swap.swappiness set_swappiness "$arg" ;;
         '')
             (( HAVE_TTY )) || die "需要交互式终端。非交互使用请加 --add / --remove / --swappiness。"
             menu ;;
     esac
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
 __LT_PAYLOAD_END__
 }
@@ -11346,12 +12601,71 @@ ask_value() {
 
 pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 # <<< lib/input.sh <<<
+# >>> lib/log.sh >>>
+# 仅在执行操作时记录。路径由脚本固定，不能用调用者的环境变量指定 root 写入位置。
+LT_LOG_DIR=/var/log/linux-tools
+LT_LOG_ACTION='' LT_LOG_RESULT='' LT_LOG_START=0 LT_LOG_WARNED=0
+
+# 在私有目录内追加单行。不接管已有的不安全路径，不改变业务脚本的 umask。
+lt_log_write() (
+    local dir=$LT_LOG_DIR file=$LT_LOG_DIR/operations.log
+    umask 077
+    if [[ ! -e $dir && ! -L $dir ]]; then
+        mkdir -m 700 -- "$dir" || [[ -d $dir ]] || return 1
+    fi
+    [[ -d $dir && ! -L $dir && -O $dir && $(stat -c %a -- "$dir") == 700 ]] || return 1
+    if [[ ! -e $file && ! -L $file ]]; then
+        ( set -C; : > "$file" ) || [[ -f $file ]] || return 1
+    fi
+    [[ -f $file && ! -L $file && -O $file && $(stat -c %a:%h -- "$file") == 600:1 ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T action=%s result=%s rc=%d elapsed_s=%d\n' \
+        -1 "$1" "$2" "$3" "$4" >> "$file"
+)
+
+# 操作名只用源码中的常量。禁止传入用户参数、命令文本、输出或错误原文。
+lt_log_begin() {
+    LT_LOG_ACTION=$1 LT_LOG_START=$SECONDS LT_LOG_RESULT=''
+}
+
+# 供操作返回和 EXIT 清理共用。先消费当前操作，避免退出时重复记一笔。
+lt_log_finish() {
+    local rc=$1 action=$LT_LOG_ACTION result=$LT_LOG_RESULT elapsed=$(( SECONDS - LT_LOG_START ))
+    LT_LOG_ACTION='' LT_LOG_RESULT=''
+    [[ -n $action ]] || return 0
+    case $rc in
+        129|130|143) result=interrupted ;;
+        *) case $result in
+            cancelled|finished) ;;
+            skipped|partial) if (( rc != 0 )); then result=failed; fi ;;
+            *) if (( rc == 0 )); then result=success; else result=failed; fi ;;
+        esac ;;
+    esac
+    if [[ ! $action =~ ^[a-z0-9][a-z0-9_.-]{0,63}$ ]] || ! lt_log_write "$action" "$result" "$rc" "$elapsed" 2>/dev/null; then
+        if (( ! LT_LOG_WARNED )); then
+            printf '操作日志写入失败，请检查 /var/log/linux-tools 的权限和磁盘空间。\n' >&2 || :
+            LT_LOG_WARNED=1
+        fi
+    fi
+    return 0
+}
+
+# 用于会返回菜单的操作。在 pause 或下一次按键覆盖退出码之前记录结果。
+lt_run() {
+    local lt_rc=0
+    lt_log_begin "$1"
+    shift
+    "$@" || lt_rc=$?
+    lt_log_finish "$lt_rc"
+    return "$lt_rc"
+}
+# <<< lib/log.sh <<<
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
 # 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
     M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=''
     MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
     MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
     MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
@@ -11418,7 +12732,9 @@ menu_line() {
     return 0
 }
 
+MENU_MAX_DIGITS=12
 menu_find() {
+    (( ${#1} <= MENU_MAX_DIGITS )) || return 1
     local i key=${1,,}
     # 用字符串去掉前导零，避免八进制和超长整数回绕。
     if [[ $key =~ ^0+([1-9][0-9]*|0)$ ]]; then key=${BASH_REMATCH[1]}; fi
@@ -11493,10 +12809,12 @@ menu_hint() {
     local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
     if [[ -n $msg ]]; then
         fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == overflow ]]; then
+        HINT="$RED$G_ERR 编号过长，Esc 清除$NC"; return
     elif [[ $buf == invalid ]]; then
         HINT="$RED$G_ERR 编号无效，请重输$NC"; return
     elif [[ -n $buf ]]; then
-        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        if [[ $buf =~ ^0+$ && -z $crumb ]]; then action=退出; else action=确认; fi
         hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
     elif [[ -n $MENU_HINT ]]; then
         hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
@@ -11547,9 +12865,25 @@ menu_draw() {
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
+    # 只复用未选中行。选中行始终重算反色和说明区所需的隐藏状态。
+    local style row_key
+    printf -v style '%q ' "$UI_W" "$TITLE_W" "$BOLD" "$CYAN" "$DIM" "$NC" "$RED" "$YELLOW" "$GREEN" "$G_WARN" "$G_ON" "$G_OFF" "$G_MORE"
+    if [[ $style != "$MENU_LINE_STYLE" ]]; then
+        M_LINE_CACHE=(); M_LINE_KEYS=(); MENU_LINE_STYLE=$style
+    fi
     for (( i = MENU_TOP; i < end; i++ )); do
-        menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
-        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
+        if (( i == sel )); then
+            menu_line "$i" 1; hidden=$STATUS_HIDDEN
+        else
+            printf -v row_key '%q ' "${M_KIND[i]}" "${M_KEY[i]}" "${M_TITLE[i]}" "${M_SHORT[i]}" "${M_STATUS[i]}"
+            if [[ ${M_LINE_KEYS[i]:-} != "$row_key" ]]; then
+                menu_line "$i" 0
+                M_LINE_KEYS[i]=$row_key; M_LINE_CACHE[i]=$LINE
+            else
+                LINE=${M_LINE_CACHE[i]}
+            fi
+        fi
+        out+="$LINE$EL"$'\n'
     done
     if (( MENU_HAS_HELP )); then
         if (( room > hdr + h )); then out+="$EL"$'\n'; fi
@@ -11645,8 +12979,10 @@ menu_run() {
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
                 [[ -n $buf ]] || origin=$sel
-                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
-                if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
+                # 超长后忽略余下数字，直到提交或明确清除，不能把尾号当成新编号。
+                [[ $buf != overflow ]] || continue
+                if [[ $buf == c || $buf == invalid ]]; then buf=''; fi
+                if (( ${#buf} < MENU_MAX_DIGITS )); then buf+=$KEY; else buf=overflow; fi
                 if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             c)
                 if menu_find c; then
@@ -11655,10 +12991,11 @@ menu_run() {
                 fi ;;
             bs)
                 [[ -n $buf ]] || continue
-                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ $buf == invalid || $buf == overflow ]]; then buf=''; else buf=${buf%?}; fi
                 if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
             enter|help)
-                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
+                if [[ $buf == overflow && $KEY == help ]]; then continue; fi
+                if [[ $KEY == enter && -z $crumb && $buf =~ ^0+$ ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
                     if ! menu_find "$buf"; then
                         # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
@@ -11704,7 +13041,7 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
+        if [[ $reply == [qQ] || ( -z $crumb && ${#reply} -le MENU_MAX_DIGITS && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
             menu_details "$FOUND"
@@ -11986,6 +13323,8 @@ case "$KERNEL_CHOICE" in
   *) clear_screen; info " 已取消，没有做任何修改。"; exit 0 ;;
 esac
 
+lt_log_begin xanmod.install
+trap 'lt_log_finish "$?"' EXIT
 page "安装 XanMod 内核 $G_ARROW ${BRANCH^^}"
 kv 系统 "$PRETTY_NAME（$DEBIAN_CODENAME）"; info "$KV"
 kv CPU级别 "$CPU_LEVEL"; info "$KV"
@@ -12051,7 +13390,7 @@ temp_key=$(mktemp)
 cleanup() {
   rm -f "$temp_key"
 }
-trap cleanup EXIT
+trap 'lt_log_finish "$?"; cleanup' EXIT
 
 # 创建 keyrings 目录
 mkdir -p /etc/apt/keyrings
@@ -12523,6 +13862,7 @@ check_sshd() {
   return 0
 }
 
+(( $# <= 1 )) || die '不接受附加参数，请使用 --help 查看用法。'
 case ${1:-} in
   -h|--help) printf '用法：bash ssh-check.sh\n读取本机 OpenSSH 服务端版本。退出码 0 不受影响，1 受影响，2 未找到，3 无法确认。\n'; exit 0 ;;
 esac
@@ -13202,8 +14542,8 @@ main() {
     fi
     trap cleanup EXIT
     detect_system
+    build_main_menu
     while true; do
-        build_main_menu
         if (( preview )); then
             MENU_PREVIEW=1
             if (( ! HAVE_TTY )); then menu_plain '' 0; return; fi
@@ -13212,6 +14552,7 @@ main() {
         if (( MENU_REFRESH )); then
             (( TUI )) && last=$MENU_CHOICE
             detect_system
+            build_main_menu
             continue
         fi
         last=$MENU_CHOICE
@@ -13226,9 +14567,14 @@ main() {
         fi
         # 每个功能独立运行，中途按 Ctrl-C 只结束当前功能。
         trap ':' INT
-        ( trap 'printf "\033[?25h\n"; exit 130' INT; run_feature "$MENU_CHOICE" )
+        (
+            trap 'printf "\033[?25h\n"; exit 130' INT
+            trap 'lt_log_finish "$?"' EXIT
+            run_feature "$MENU_CHOICE"
+        )
         (( $? == 130 )) && stty sane </dev/tty 2>/dev/null
         trap 'printf "\n"; exit 130' INT
+        build_main_menu
     done
 }
 
@@ -13243,7 +14589,7 @@ run_feature() {
         7)  run_own_menu "内核漏洞 CVE-2026-98432" "$CVE_98432_SH" ;;
         8)  run_own_menu "内核漏洞 CVE-2026-99288" "$CVE_99288_SH" ;;
         9)  run_own_menu "sing-box 节点" "$SINGBOX" ;;
-        10) do_apt_install "q" "$Q_SH" "$(status_q)" ;;
+        10) status_q; do_apt_install "q" "$Q_SH" "$MENU_STATUS" ;;
         11) do_go ;;
         12) run_own_menu "Docker + Compose" "$DOCKER_SH" ;;
         13) do_motd ;;

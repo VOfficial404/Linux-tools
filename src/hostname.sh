@@ -21,6 +21,7 @@ CLOUD_KEEP="$CLOUD_CFG_DIR/99-linux-tools-hostname.cfg"
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # Linux 内核主机名最多 64 字节；分段读取前先检查整个参数，避免漏掉换行后的内容。
 valid_hostname() {
@@ -142,8 +143,10 @@ keep_with_cloud_init() {
 
 main() {
     local old new input
+    (( $# <= 1 )) || die "不接受附加参数，请使用 --help 查看用法。"
     case ${1:-} in
         -h|--help) info "用法: sudo bash ${0##*/} [新主机名]"; exit 0 ;;
+        *) (( $# == 0 )) || valid_hostname "${1,,}" || die "主机名不合法。" ;;
     esac
     [[ $EUID -eq 0 ]] || die "请使用 root 权限运行：sudo bash $0"
 
@@ -174,6 +177,7 @@ main() {
         exit 0
     fi
 
+    lt_log_begin hostname.sync
     if [[ $new != "$old" ]]; then
         set_hostname "$new" || die "修改主机名失败。"
     fi
@@ -184,4 +188,5 @@ main() {
     info "   ${DIM}当前 shell 的提示符要重新登录后才会显示新主机名。$NC"
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"

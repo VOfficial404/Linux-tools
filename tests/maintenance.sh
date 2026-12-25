@@ -20,7 +20,7 @@ failures=0
 check() {
     local description=$1; shift
     if "$@"; then printf 'PASS %s\n' "$description"; else
-        printf 'FAIL %s\n' "$description" >&2
+        builtin printf 'FAIL %s\n' "$description" >&2
         failures=$((failures + 1))
     fi
 }
@@ -30,11 +30,23 @@ info() { :; }
 ok() { successes=$((successes + 1)); }
 successes=0
 
+# 默认透传原命令，仅在指定的故障用例中返回失败。
+fault=none
+cp() {
+    if [[ $fault == backup && ${!#} == "$sandbox/fstab.bak."* ]]; then return 1; fi
+    [[ $fault != cp ]] && command cp "$@"
+}
+chmod() { [[ $fault != chmod ]] && command chmod "$@"; }
+printf() {
+    [[ $fault != write || ${2-} != '# 由 Linux-tools '* ]] || return 1
+    builtin printf "$@"
+}
+
 load_fn hostname valid_hostname
 check '正常域名' valid_hostname web-1.example
 check '拒绝多行参数' reject valid_hostname $'web\nextra'
 check '拒绝空标签' reject valid_hostname a..b
-printf -v label '%063d' 0
+builtin printf -v label '%063d' 0
 check '允许 64 字节' valid_hostname "${label:1}.a"
 check '拒绝 65 字节' reject valid_hostname "$label.a"
 
@@ -64,6 +76,8 @@ done
 SWAPFILE="$sandbox/swapfile"
 (
     load_fn swap ask_value
+    source lib/log.sh
+    lt_log_write() { :; }
     load_fn swap interactive_add
     load_fn swap main
     DIM='' NC='' RED='' YELLOW='' G_ARROW='' BOLD='' KV=''
@@ -92,10 +106,10 @@ blkid() { printf '%s\n' "$signature"; }
 fstab_has_swapfile() { return 1; }
 fstab_remove_swapfile() { return "$fstab_status"; }
 signature=ext4; fstab_status=0
-printf 'data' > "$SWAPFILE"
+builtin printf 'data' > "$SWAPFILE"
 check '拒删非 swap 文件' reject remove_swapfile
 check '保留原数据' test -s "$SWAPFILE"
-printf 'swap' > "$SWAPFILE"
+builtin printf 'swap' > "$SWAPFILE"
 signature=swap; fstab_status=1
 check 'fstab 修改失败时返回失败' reject remove_swapfile
 check 'fstab 修改失败保留文件' test -s "$SWAPFILE"
@@ -109,7 +123,7 @@ mem_mb() { printf '100'; }
 step() { :; }
 swapon() { if [[ $1 == "$SWAPFILE" ]]; then resumed=1; else printf '%s 0\n' "$SWAPFILE"; fi; }
 swapoff() { resumed=0; }
-printf 'swap' > "$SWAPFILE"
+builtin printf 'swap' > "$SWAPFILE"
 fstab_status=1; resumed=0
 check '关闭后更新失败' reject remove_swapfile
 check '尝试重新启用原 swap' test "$resumed" = 1
@@ -120,26 +134,23 @@ load_fn swap fstab_add_swapfile
 load_fn swap rewrite_fstab
 load_fn swap backup_fstab
 date() { printf '20250101_000000'; }
-cp() {
-    if [[ ${!#} == "$sandbox/fstab.bak."* ]]; then return 1; fi
-    command cp "$@"
-}
+fault=backup
 SWAPFILE=/sample
-printf '/sample /mnt ext4 defaults 0 0\n/other none swap sw 0 0\n' > "$sandbox/expected"
-cp "$sandbox/expected" "$sandbox/fstab"
-printf '/sample none swap sw 0 0\n' >> "$sandbox/fstab"
-cp "$sandbox/fstab" "$sandbox/before"
+builtin printf '/sample /mnt ext4 defaults 0 0\n/other none swap sw 0 0\n' > "$sandbox/expected"
+command cp "$sandbox/expected" "$sandbox/fstab"
+builtin printf '/sample none swap sw 0 0\n' >> "$sandbox/fstab"
+command cp "$sandbox/fstab" "$sandbox/before"
 check '备份失败中止写入' reject fstab_remove_swapfile
 check '备份失败内容不变' cmp -s "$sandbox/before" "$sandbox/fstab"
-unset -f cp
+fault=none
 check '未留下失败备份' reject compgen -G "$sandbox/fstab.bak.*"
-chmod 640 "$sandbox/fstab"
+command chmod 640 "$sandbox/fstab"
 mode=$(stat -c %a "$sandbox/fstab")
 check '移除挂载表条目' fstab_remove_swapfile
 check '保留同路径非 swap 和其他 swap' cmp -s "$sandbox/expected" "$sandbox/fstab"
 check '移除保留权限' test "$(stat -c %a "$sandbox/fstab")" = "$mode"
 first=("$sandbox"/fstab.bak.*)
-printf '%s' "$(cat "$sandbox/expected")" > "$sandbox/no-newline"
+builtin printf '%s' "$(cat "$sandbox/expected")" > "$sandbox/no-newline"
 cat "$sandbox/no-newline" > "$sandbox/fstab"
 check '末行无换行时添加挂载表条目' fstab_add_swapfile
 check '添加保留权限' test "$(stat -c %a "$sandbox/fstab")" = "$mode"
@@ -156,7 +167,7 @@ unset -f date
 for action in remove add; do
     original="$sandbox/before"
     if [[ $action == add ]]; then original="$sandbox/no-newline"; fi
-    cp "$original" "$sandbox/fstab"
+    command cp "$original" "$sandbox/fstab"
     awk() {
         if [[ $* == *"-v action="* ]]; then printf 'partial'; return 1; fi
         command awk "$@"
@@ -172,23 +183,23 @@ for action in remove add; do
 done
 
 rm -- "$sandbox/fstab"
-mkdir "$sandbox/fstab"
+command mkdir "$sandbox/fstab"
 check '添加拒绝目录' reject fstab_add_swapfile
 check '移除拒绝目录' reject fstab_remove_swapfile
 rmdir "$sandbox/fstab"
 target="$sandbox/target"
-cp "$sandbox/no-newline" "$target"
+command cp "$sandbox/no-newline" "$target"
 if ! MSYS=winsymlinks:nativestrict ln -s "$target" "$sandbox/fstab" 2>/dev/null || [[ ! -L $sandbox/fstab ]]; then
-    printf '当前环境无法创建符号链接，仅模拟 -L 判定\n'
+    builtin printf '当前环境无法创建符号链接，仅模拟 -L 判定\n'
     target="$sandbox/fstab"
-    cp "$sandbox/no-newline" "$target"
+    command cp "$sandbox/no-newline" "$target"
     load_fn swap fstab_has_swapfile mock_link
     load_fn swap backup_fstab mock_link
 fi
 check '添加拒绝符号链接' reject fstab_add_swapfile
 check '移除拒绝无条目的符号链接' reject fstab_remove_swapfile
 check '链接目标不变' cmp -s "$sandbox/no-newline" "$target"
-cp "$sandbox/before" "$target"
+command cp "$sandbox/before" "$target"
 check '添加拒绝已有条目的符号链接' reject fstab_add_swapfile
 check '移除拒绝符号链接' reject fstab_remove_swapfile
 if [[ $target != "$sandbox/fstab" ]]; then check '保留链接' test -L "$sandbox/fstab"; fi
@@ -203,23 +214,32 @@ reload_ssh() { reloads=$((reloads + 1)); [[ $reload == good ]]; }
 load_effective() { :; }
 eff() { printf 'yes'; }
 syntax=bad; reload=good; reloads=0; successes=0
-printf 'original\n\n' > "$sandbox/original"
-cp "$sandbox/original" "$CONF"
+builtin printf 'original\n\n' > "$sandbox/original"
+command cp "$sandbox/original" "$CONF"
 check 'SSH 校验失败返回错误' reject restore_login
 check '校验失败不重载' test "$reloads" = 0
 check '校验失败原样恢复配置' cmp -s "$sandbox/original" "$CONF"
-cp "$sandbox/original" "$CONF"
+command cp "$sandbox/original" "$CONF"
 syntax=good; reload=bad
 check 'SSH 重载失败返回错误' reject restore_login
 check '重载失败原样恢复配置' cmp -s "$sandbox/original" "$CONF"
 check '失败时不报成功' test "$successes" = 0
 reload=good; reloads=0
-cp "$sandbox/original" "$CONF"
+command cp "$sandbox/original" "$CONF"
 check 'SSH 恢复成功' restore_login
 check '成功后删除配置' test ! -e "$CONF"
 check '重复恢复成功' restore_login
 check '仅重载一次' test "$reloads" = 1
 
+(
+    load_fn ssh-keyonly keys_of
+    getent() { printf 'member:x:1000:1000::%s:/bin/bash\n' "$sandbox"; }
+    eff() { echo none; }
+    ssh-keygen() { printf 'fixture\n'; }
+    printf 'fixture\n' > "$sandbox/none"
+    [[ $(keys_of member) == 0 ]]
+) || { printf 'FAIL AuthorizedKeysFile none 被当成公钥路径\n' >&2; exit 1; }
+printf 'PASS AuthorizedKeysFile none 不接受同名文件\n'
 load_fn ssh-keyonly enable_keyonly
 load_fn ssh-keyonly apply_keyonly
 CONF_DIR=$sandbox
@@ -228,10 +248,22 @@ RED='' BOLD='' G_WARN='' NC='' CYAN='' BADGE='' KV=''
 section() { :; }
 badge() { :; }
 kv() { :; }
-ask_yn() { return 0; }
-current_user() { printf alice; }
-login_users() { printf 'root\nalice\n'; }
-keys_of() { if [[ $1 == root ]]; then printf 1; else printf '%s' "$alice_keys"; fi; }
+prompts=0; sudo_user=alice; bob_keys=0
+ask_yn() { prompts=$((prompts + 1)); [[ $fault != cancel ]]; }
+current_user() { printf root; }
+login_users() { printf 'root\nalice\nbob\n'; }
+keys_of() {
+    case $1 in
+        root) printf 1 ;;
+        alice) printf '%s' "$alice_keys" ;;
+        bob) printf '%s' "$bob_keys" ;;
+    esac
+}
+sudo() {
+    [[ $# == 7 && $1 == -n && $2 == -l && $3 == -U && $4 == "$sudo_user" &&
+       $5 == -u && $6 == root && $7 == /bin/sh ]] || return 1
+    printf '/bin/sh\n'
+}
 mock_sshd() { [[ $1 == -t && $fault != syntax ]]; }
 load_effective() { SSHD_T=mock; }
 eff() {
@@ -241,17 +273,31 @@ eff() {
         *) printf no ;;
     esac
 }
-cp() { [[ $fault != cp ]] && command cp "$@"; }
 sed() { command sed "$@" && [[ $fault != sed ]]; }
-chmod() { [[ $fault != chmod ]] && command chmod "$@"; }
-printf() {
-    [[ $fault != write || ${2-} != '# 由 Linux-tools '* ]] || return 1
-    builtin printf "$@"
-}
 fault=none; alice_keys=1; root_setting=no; successes=0
 printf '# main\n' > "$sandbox/main.before"
 cp "$sandbox/main.before" "$MAIN_CONF"
 cp "$sandbox/original" "$CONF"
+reloads=0; sudo_user=bob
+check '密钥与 sudo 分属两人时拒绝禁止 root' reject apply_keyonly no
+root_setting=forced-commands-only
+check '保留强制命令模式也需密钥管理员' reject apply_keyonly keep
+root_setting=no; sudo_user=''
+check '保持禁止 root 时拒绝无授权用户' reject apply_keyonly keep
+without_sudo() (
+    unset -f sudo
+    PATH=$sandbox
+    ! apply_keyonly no && (( prompts == 0 ))
+)
+check '找不到 sudo 时在确认前拒绝' without_sudo
+check '资格不足不进入确认' test "$prompts" = 0
+sudo_user=alice; fault=cancel
+check '管理员仍需确认' reject apply_keyonly no
+check '确认一次' test "$prompts" = 1
+check '拒绝或取消不重载' test "$reloads" = 0
+check '拒绝或取消不改主配置' cmp -s "$sandbox/main.before" "$MAIN_CONF"
+check '拒绝或取消不改旧配置' cmp -s "$sandbox/original" "$CONF"
+check '拒绝或取消不生成备份' reject compgen -G "$MAIN_CONF.bak.*"
 for fault in cp write chmod sed syntax pubkey root reload; do
     reloads=0; reload=good; root_setting=no
     if [[ $fault == root ]]; then root_setting=yes; fi
@@ -277,11 +323,20 @@ check '写入原 root 设置' grep -Fxq 'PermitRootLogin no' "$CONF"
 check '添加 Include' grep -Fxq 'Include mock_sshd_config.d/*.conf' "$MAIN_CONF"
 check '保留主配置备份' cmp -s "$sandbox/main.before" "$MAIN_CONF".bak.*
 cp "$MAIN_CONF" "$sandbox/included"
-root_setting=without-password
+root_setting=forced-commands-only; sudo_user=bob; bob_keys=1
+info() { printf '%s\n' "$*" >> "$sandbox/messages"; }
+check '后一个用户同时有密钥和授权' apply_keyonly keep
+check '保留强制命令模式' grep -Fxq 'PermitRootLogin forced-commands-only' "$CONF"
+check '两条验证命令均使用管理员' test "$(grep -c 'ssh .*bob@' "$sandbox/messages")" = 2
+check '不建议 root 登录' reject grep -q 'root@' "$sandbox/messages"
+info() { :; }
+root_setting=without-password; sudo_user=''; alice_keys=0; bob_keys=0
+check '保留 without-password 时允许仅有 root 密钥' apply_keyonly keep
+check '写入规范名称' grep -Fxq 'PermitRootLogin prohibit-password' "$CONF"
 check '接受 sshd 的 without-password 别名' apply_keyonly prohibit-password
 check '不重复添加 Include' cmp -s "$sandbox/included" "$MAIN_CONF"
-check '每次成功仅重载一次' test "$reloads" = 2
-reload=bad; root_setting=no
+check '每次成功仅重载一次' test "$reloads" = 4
+reload=bad; root_setting=no; sudo_user=alice; alice_keys=1
 printf 'no final newline' > "$sandbox/old"
 cp "$sandbox/old" "$CONF"
 check '已有 Include 时重载失败' reject apply_keyonly no

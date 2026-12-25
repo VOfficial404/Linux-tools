@@ -35,6 +35,7 @@ DOCKER_LEVEL=1   # 1=停止的容器、悬空镜像、构建缓存  2=再加所�
 
 # @include lib/ui.sh
 # @include lib/input.sh
+# @include lib/log.sh
 
 # @include lib/menu.sh
 
@@ -189,12 +190,13 @@ is_on() {
 #   6.1.0-21-amd64 / 6.1.0-21-cloud-amd64 -> 6.1.0-21      （Debian 12）
 #   6.12.38+deb13-amd64                   -> 6.12.38+deb13 （Debian 13）
 kernel_abi() {
-    [[ $1 =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9]+)?(\+[A-Za-z0-9.~]+)?) ]] && printf '%s' "${BASH_REMATCH[1]}"
+    [[ ${1%%:*} =~ ^([0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9]+)?(\+[A-Za-z0-9.~]+)?)(-|$) ]] && printf '%s' "${BASH_REMATCH[1]}"
 }
 
 KERNEL_PURGE=(); KERNEL_KEEP=()
 scan_kernels() {
     local title="旧内核"
+    KERNEL_KEEP=(); KERNEL_PURGE=()
     if (( IS_CONTAINER )); then
         add_item kernels "$title" "容器内不涉及内核" 0 0 ""
         return
@@ -204,11 +206,11 @@ scan_kernels() {
     running_abi=$(kernel_abi "$RUNNING_KERNEL") || running_abi=''
     # 只查询一次，避免分别匹配时因未安装 headers 把查询错误与无结果混淆。
     packages=$(dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package} ${Version}\n' |
-        awk '$1 ~ /^(ii|rc)$/ && $2 ~ /^linux-(image|headers)-[0-9]/ { print $1, $2, $3 }') || return 1
+        awk '$1 ~ /^(ii|hi|rc)$/ && $2 ~ /^linux-(image|headers)-[0-9]/ { print $1, $2, $3 }') || return 1
 
     while read -r status pkg ver; do
-        [[ $status == ii && $pkg == linux-image-* ]] || continue
-        [[ -n $running_abi && $(kernel_abi "${pkg#linux-image-}") == "$running_abi" ]] && found=1
+        [[ $status != rc && $pkg == linux-image-* ]] || continue
+        [[ -n $running_abi && ${pkg%%:*} == "linux-image-$RUNNING_KERNEL" ]] && found=1
         if [[ -z $newest_ver ]] || dpkg --compare-versions "$ver" gt "$newest_ver"; then
             newest_pkg=$pkg; newest_ver=$ver
         elif (( $? != 1 )); then
@@ -221,14 +223,13 @@ scan_kernels() {
         add_item kernels "$title" "运行中的内核不是通过 apt 安装的，为安全起见跳过" 0 0 ""
         return
     fi
-    newest_abi=$(kernel_abi "${newest_pkg#linux-image-}")
+    newest_abi=$(kernel_abi "${newest_pkg#linux-image-}") || return 1
 
     # 同时处理只剩配置文件（rc 状态）的旧内核包
     while read -r status pkg ver; do
-        abi=$(kernel_abi "${pkg#linux-*-}")
-        [[ -n $abi ]] || continue        # linux-image-amd64 等元包不带版本号，永远不动
-        if [[ $abi == "$running_abi" || $abi == "$newest_abi" ]]; then
-            [[ $status == ii ]] && KERNEL_KEEP+=("$pkg")
+        abi=$(kernel_abi "${pkg#linux-*-}") || continue
+        if [[ $status == hi || $abi == "$running_abi" || $abi == "$newest_abi" ]]; then
+            KERNEL_KEEP+=("$pkg")
         else
             KERNEL_PURGE+=("$pkg")
         fi
@@ -243,9 +244,27 @@ scan_kernels() {
     fi
 }
 
+# 保留项按包名保护所有架构。只有明确列出的旧内核允许删除，不能靠去掉架构扩大范围。
+kernel_removal_safe() {
+    local p=$1 keep
+    [[ $p =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || return 1
+    for keep in "${KERNEL_KEEP[@]}"; do
+        [[ ${p%%:*} != "${keep%%:*}" ]] || return 1
+    done
+    case ${p%%:*} in
+        linux-image-[0-9]*|linux-headers-[0-9]*)
+            (( ! IS_CONTAINER && ${#KERNEL_KEEP[@]} )) && in_list "$p" "${KERNEL_PURGE[@]}" ;;
+        linux-image*|linux-headers*|linux-modules*|linux-base|linux-signed-*|linux-kbuild-*|linux-xanmod*)
+            return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 step_kernels() {
-    local sim p extra=()
-    if ! sim=$(LC_ALL=C apt-get -s purge "${KERNEL_PURGE[@]}" 2>&1); then
+    local sim p extra=() removed=0
+    local args=(purge -y "${KERNEL_PURGE[@]}")
+    if (( ! ${#KERNEL_PURGE[@]} )); then STEP_SKIPPED=1; return 0; fi
+    if ! sim=$(LC_ALL=C apt-get -s "${args[@]}" -o DPkg::Lock::Timeout=120 2>&1); then
         warn "apt 模拟删除失败，跳过内核清理："
         printf '%s\n' "$sim" | tail -n 3 >&2
         return 1
@@ -253,26 +272,29 @@ step_kernels() {
     local action rest
     while read -r action p rest; do
         [[ $action == Purg || $action == Remv ]] || continue
-        in_list "$p" "${KERNEL_PURGE[@]}" || extra+=("$p")
+        if ! kernel_removal_safe "$p"; then
+            warn "无法安全删除 $p，已放弃内核清理。"
+            return 1
+        fi
+        if in_list "$p" "${KERNEL_PURGE[@]}"; then
+            removed=1
+        else
+            extra+=("$p")
+        fi
     done <<<"$sim"
+    if (( ! removed )); then STEP_SKIPPED=1; return 0; fi
 
     if (( ${#extra[@]} )); then
-        for p in "${extra[@]}"; do
-            if in_list "$p" "${KERNEL_KEEP[@]}"; then
-                warn "apt 会连带删除需要保留的 $p，已放弃内核清理。"
-                return 1
-            fi
-        done
         warn "apt 表示还会连带删除以下软件包："
         printf '      %s\n' "${extra[@]}" >&2
         if (( ASSUME_YES )); then
             warn "自动模式不允许连带删除，已跳过内核清理。"
             return 1
         fi
-        ask_yn "仍然继续吗？" n || { STEP_SKIPPED=1; return 0; }
+        ask_yn "仍然继续吗？" n || { STEP_SKIPPED=1; LT_LOG_RESULT=cancelled; return 0; }
     fi
 
-    run apt_get purge -y "${KERNEL_PURGE[@]}" || return 1
+    run apt_get "${args[@]}" || return 1
     if command -v update-grub >/dev/null 2>&1; then
         run update-grub || return 1
     fi
@@ -282,19 +304,59 @@ step_kernels() {
 # ---- 2. 不再需要的依赖包 -----------------------------------------------------
 ORPHANS=()
 scan_orphans() {
-    local p simulation action rest
-    simulation=$(LC_ALL=C apt-get -s autoremove --purge) || return 1
+    local p simulation action rest plan=() deps=() kernel=''
+    local -A approved=()
+    if [[ ${1:-} == recheck ]]; then
+        # 软件包多时也只遍历一次已确认清单，架构后缀属于完整包名。
+        for p in "${ORPHANS[@]}"; do approved["$p"]=1; done
+    else
+        ORPHANS=()
+    fi
+    if ! simulation=$(LC_ALL=C apt-get -s autoremove --purge -y -o DPkg::Lock::Timeout=120); then
+        warn "apt 模拟清理依赖失败。"
+        return 1
+    fi
     while read -r action p rest; do
-        [[ $action == Purg || $action == Remv ]] && ORPHANS+=("$p")
+        [[ $action == Purg || $action == Remv ]] || continue
+        if ! kernel_removal_safe "$p"; then
+            warn "无法安全删除 $p，已放弃依赖清理。"
+            return 1
+        fi
+        if [[ ${1:-} == recheck && -z ${approved[$p]:-} ]]; then
+            warn "apt 新增了未经确认的删除项 $p，请重新扫描。"
+            return 1
+        fi
+        plan+=("$p")
+        case $p in
+            linux-image-*|linux-headers-*) kernel=$p ;;
+            *) deps+=("$p") ;;
+        esac
     done <<<"$simulation"
+
+    if [[ ${1:-} == recheck ]]; then
+        # 先查完整份清单，避免旧内核掩盖后面的新增项。只有内核步骤能删除旧内核。
+        if [[ -n $kernel ]]; then
+            warn "依赖清理仍会删除 $kernel，已跳过本次 autoremove。"
+            STEP_SKIPPED=1
+        elif (( ! ${#plan[@]} )); then
+            STEP_SKIPPED=1
+        fi
+        return 0
+    fi
+    ORPHANS=("${plan[@]}")
     if (( ${#ORPHANS[@]} )); then
-        add_item orphans "不再需要的依赖包" "${#ORPHANS[@]} 个，约 $(human_kb "$(pkgs_kb "${ORPHANS[@]}")")" 1 1 \
-            "可能一并删除部分旧内核。执行 apt-get autoremove --purge"
+        local note='复核时含旧内核或头文件则跳过整次依赖清理。'
+        [[ -z $kernel ]] || note+="扫描发现 $kernel。"
+        add_item orphans "不再需要的依赖包" "普通依赖 ${#deps[@]} 个，约 $(human_kb "$(pkgs_kb "${deps[@]}")")" 1 1 "$note"
     else
         add_item orphans "不再需要的依赖包" "没有" 0 0 ""
     fi
 }
-step_orphans() { run apt_get autoremove --purge -y; }
+step_orphans() {
+    scan_orphans recheck || return 1
+    if (( STEP_SKIPPED )); then return 0; fi
+    run apt_get autoremove --purge -y
+}
 
 # ---- 3. APT 下载缓存 ---------------------------------------------------------
 scan_aptcache() {
@@ -331,7 +393,7 @@ step_journal() {
 
 # ---- 5. 已轮转的旧日志 -------------------------------------------------------
 # syslog.1、*.log.2.gz 之类 logrotate 留下的历史文件；不碰 /var/log/journal
-ROTATED_FIND=(/var/log -xdev -path /var/log/journal -prune -o -type f
+ROTATED_FIND=(/var/log -xdev '(' -path /var/log/journal -o -path "$LT_LOG_DIR" ')' -prune -o -type f
     '(' -name '*.gz' -o -name '*.xz' -o -name '*.zst' -o -name '*.old' -o -regex '.*\.[0-9]+' ')')
 scan_rotated() {
     local kb
@@ -345,7 +407,7 @@ scan_rotated() {
 step_rotated() { run find "${ROTATED_FIND[@]}" -exec rm -f -- {} +; }
 
 # ---- 6. 截断当前日志 ---------------------------------------------------------
-ACTIVE_LOG_FIND=(/var/log -xdev -path /var/log/journal -prune -o -type f -size +0
+ACTIVE_LOG_FIND=(/var/log -xdev '(' -path /var/log/journal -o -path "$LT_LOG_DIR" ')' -prune -o -type f -size +0
     '(' -name '*.log' -o -name syslog -o -name messages -o -name debug ')')
 scan_truncate() {
     local kb
@@ -517,7 +579,7 @@ check_build() {
                 journal) detail="占用${detail#当前占用}"; brief=$detail ;;
             esac
             case ${ITEM_ID[i]} in
-                orphans)   level=warn; brief='可能连带删除旧内核' ;;
+                orphans)   level=warn; brief='含旧内核或头文件则跳过' ;;
                 truncate) level=danger; brief="清零 ${brief#约 }" ;;
                 tmp)       level=warn; brief='可能误删在用文件' ;;
                 docker)    level=warn; brief='删除已停止的容器' ;;
@@ -715,7 +777,7 @@ show_plan() {
                 fi ;;
             truncate) extra='保留文件，清空后丢失排障记录' ;;
             usercache) extra='缓存需重建，下次使用会变慢' ;;
-            orphans) extra='可能一并删除部分旧内核' ;;
+            orphans) extra=${ITEM_NOTE[i]} ;;
             tmp)
                 extra='/tmp、/var/tmp，无法识别所有在用文件。'
                 if [[ $TMP_POLICY == system ]]; then
@@ -741,7 +803,14 @@ run_step() {
     local title=$1 fn=$2
     STEP_SKIPPED=0
     printf '\n %s%s%s %s%s%s\n' "$CYAN" "$G_SEL" "$NC" "$BOLD" "$title" "$NC"
-    if ! "$fn"; then
+    local rc=0
+    if (( ! DRY_RUN )); then lt_log_begin "clear.${fn#step_}"; fi
+    "$fn" || rc=$?
+    if (( ! DRY_RUN )); then
+        if (( STEP_SKIPPED && ! rc )) && [[ -z $LT_LOG_RESULT ]]; then LT_LOG_RESULT=skipped; fi
+        lt_log_finish "$rc"
+    fi
+    if (( rc )); then
         warn "「$title」失败，请检查上方错误。"
         return 1
     fi
@@ -813,4 +882,5 @@ main() {
     (( failed == 0 ))
 }
 
+trap 'lt_log_finish "$?"' EXIT
 main "$@"
