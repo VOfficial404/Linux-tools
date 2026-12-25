@@ -14,13 +14,13 @@
 
 ### 只读预览
 
-拿到仓库或整合版后，在 Debian 终端执行下面的命令。预览无需 root，可以浏览全部 16 个工具。回车只查看说明，退出不会执行所选功能。
+在 Debian 的 Bash 终端里用普通用户即可预览全部 16 个工具。下面的命令会联网读取并执行菜单脚本，请先确认来源可信。预览时按回车只显示说明。
 
 ```bash
-bash linux-tools.sh --preview
+bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/menu.sh) --preview
 ```
 
-在线菜单也支持 `bash menu.sh --preview`。常见的 80×24 窗口可以一屏显示全部选项。按 `Tab` 换组，`r` 刷新，`q` 退出。参见[菜单实景与按键](docs/README.md#菜单预览)。
+已有本地文件时运行 `bash linux-tools.sh --preview` 或 `bash menu.sh --preview`。80×24 窗口可以一屏显示全部选项。按 `Tab` 换组，`r` 刷新，`q` 退出。参见[菜单实景与按键](docs/README.md#菜单预览)。
 
 ### 直接运行，不在当前目录保存入口脚本
 
