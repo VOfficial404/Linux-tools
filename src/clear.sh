@@ -588,9 +588,9 @@ show_menu() {
     for i in "${!ITEM_ID[@]}"; do
         mark='[ ]'
         if (( ! ITEM_AVAIL[i] )); then
-            mark="$DIM[-]$NC"
+            mark="${DIM}[-]$NC"
         elif (( ITEM_ON[i] )); then
-            mark="$GREEN[x]$NC"
+            mark="${GREEN}[x]$NC"
         fi
         printf ' %s%d%s %s %s%s%s%s%s\n' "$CYAN" "$((i + 1))" "$NC" "$mark" "${ITEM_TITLE[i]}" "$indent" "$DIM" "${ITEM_INFO[i]}" "$NC"
         [[ -z ${ITEM_NOTE[i]} ]] || printf '   %s\n' "${ITEM_NOTE[i]}"
