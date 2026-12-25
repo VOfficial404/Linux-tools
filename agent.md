@@ -1,6 +1,6 @@
 # Linux-tools 维护交接
 
-本轮基线为 `b37e204`。面向 Debian 12 和 13，正式运行入口是仓库根目录的 `menu.sh`、`linux-tools.sh`、`ssh-check.sh` 以及 `Debian/*.sh`。用法见[使用手册](docs/README.md)，已验证范围和剩余注意事项见[审查记录](docs/REVIEW.md)。
+本轮终端界面重构以 `f33cb0a` 为基线。面向 Debian 12 和 13，正式运行入口是仓库根目录的 `menu.sh`、`linux-tools.sh`、`ssh-check.sh` 以及 `Debian/*.sh`。用法见[使用手册](docs/README.md)，已验证范围和剩余注意事项见[审查记录](docs/REVIEW.md)。
 
 ## 改动入口
 
@@ -14,6 +14,14 @@
 | 内核维护与恢复 | `lib/kernel.sh`、`src/cve-*.sh` | 版本判断保留各自规则。恢复失败保留状态文件，提示用户核查。 |
 | 登录面板 | `update-motd/` | 由 `/bin/sh` 运行，用 dash 检查。 |
 | 构建与测试 | `build.sh`、`tests/`、`.github/workflows/check.yml` | 发布文件由模板生成。新增功能时同步清单、依赖顺序、菜单编号和回归。 |
+
+## 界面维护
+
+主菜单的 `0` 加回车和 `q` 为退出键，退出不占工具行。子菜单保留 `0` 返回。改动编号时同时核对 `menu_find`、`run_feature` 和普通输入模式。选中行的反色必须连续，风险符号在关闭颜色后仍需可读。
+
+`menu_item` 依次接收快捷键、名称、状态、说明、短名称和短说明。状态使用 `级别|内容`，留空时传空串。短名称为空时沿用名称。窄屏下方优先说明风险，完整内容通过 `?` 查看。更新说明时请保持风险、确认默认值和实际动作一致。
+
+用 `SHOW_MENU=1 bash tests/ui.sh` 和 `SHOW_MENU=compact bash tests/ui.sh` 获取两段演示，去掉 PASS 行后同步到使用手册。Linux 的真实终端回归只调用两个入口的 `--preview`。不要通过主菜单执行真实操作来验证排版。
 
 ## 构建与复验
 
@@ -34,7 +42,8 @@ git status --short
 
 | 测试 | 覆盖范围 |
 |---|---|
-| `tests/ui.sh`、`tests/navigation.sh`、`tests/terminal.py` | 真实菜单的五种布局、快捷键、已移除编号、上传确认、Go 环境文件。Linux 伪终端覆盖两个入口的实际按键和缩放。 |
+| `tests/ui.sh`、`tests/navigation.sh`、`tests/terminal.py` | 16 项在 9 种尺寸下的 144 帧、快捷键、无效编号、详情、上传确认与 Go 环境文件。Linux 伪终端覆盖两个入口的彩色、无色 ASCII 和普通模式。 |
+| `tests/submenus.sh` | 从发布文件提取菜单函数，在 80、36、24 列检查子菜单、清理风险、取消删除登录标志、Swap 读数及回退。 |
 | `tests/clear-input.sh`、`tests/cleanup-errors.sh` | 容量解析、传给日志工具的参数、预演、临时文件策略和部分失败汇总。 |
 | `tests/maintenance.sh`、`tests/swap-failures.sh` | Swap 权限、签名、挂载表、激活与回滚、XanMod 取消、SSH 配置恢复。 |
 | `tests/hostname.sh`、`tests/recovery.sh` | 同名重试、hosts 和 cloud-init、SSH 服务和网卡状态恢复。 |

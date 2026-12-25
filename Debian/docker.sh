@@ -62,10 +62,10 @@ unset _probe
 
 if (( UNICODE )); then
     G_HR='─'; G_SEL='▸'; G_ON='●'; G_OFF='○'; G_WARN='▲'; G_OK='✓'; G_ERR='✗'
-    G_BAR='█'; G_BAR0='░'; G_DOT='·'; G_MORE='…'; G_UPDN='↑↓'; G_UP='↑'; G_DOWN='↓'; G_LOGO='◆'; G_ARROW='›'
+    G_BAR='█'; G_BAR0='░'; G_DOT='·'; G_MORE='…'; G_UPDN='↑↓'; G_ARROW='›'
 else
     G_HR='-'; G_SEL='>'; G_ON='*'; G_OFF='o'; G_WARN='!'; G_OK='+'; G_ERR='x'
-    G_BAR='#'; G_BAR0='.'; G_DOT='|'; G_MORE='..'; G_UPDN='Up/Down'; G_UP='^'; G_DOWN='v'; G_LOGO='#'; G_ARROW='>'
+    G_BAR='#'; G_BAR0='.'; G_DOT='|'; G_MORE='..'; G_UPDN='j/k'; G_ARROW='>'
 fi
 
 info() { printf '%s\n' "$*"; }
@@ -123,7 +123,7 @@ hr() { local n=$1; (( n < 0 )) && n=0; printf -v HR '%*s' "$n" ''; HR="$DIM${HR/
 # badge <状态> [最大宽度]：彩色状态放进 BADGE
 badge() {
     local level text max=${2:-200} g c
-    BADGE=''
+    BADGE=''; BADGE_TEXT=''; BADGE_W=0
     [[ -n $1 ]] || return 0
     if [[ $1 == *'|'* ]]; then level=${1%%|*}; text=${1#*|}; else level=info; text=$1; fi
     case $level in
@@ -135,7 +135,8 @@ badge() {
     esac
     (( max > 2 )) || return 0
     fit "$text" $(( max - 2 ))
-    BADGE="$c$g $FIT$NC"
+    BADGE_TEXT="$g $FIT"; BADGE_W=$(( WIDTH + 2 ))
+    BADGE="$c$BADGE_TEXT$NC"
 }
 
 # 窄窗口也按实际列数裁剪，末列留空，避免 SSH 终端自动换行。
@@ -150,7 +151,11 @@ term_size() {
     [[ $c =~ ^[1-9][0-9]{0,3}$ ]] || c=80
     TERM_ROWS=$r; TERM_COLS=$c
     UI_W=$(( c - 1 )); (( UI_W > 96 )) && UI_W=96
-    TITLE_W=$(( UI_W * 2 / 5 )); (( TITLE_W > 28 )) && TITLE_W=28
+    # 在窄屏中优先容纳完整的短名称，余下空间只放能读完的状态。
+    TITLE_W=26
+    (( UI_W < 64 )) && TITLE_W=22
+    (( UI_W < 47 )) && TITLE_W=17
+    (( UI_W < 35 )) && TITLE_W=13
     return 0
 }
 
@@ -163,12 +168,25 @@ fit_line() {
     return 0
 }
 
+# 标题与右侧位置共用一行。宽度不足时保留当前位置或预览标志。
 title_line() {
-    local label=${1:-${MENU_SOURCE:-系统工具}}
-    fit_line "$label" $(( ${UI_W:-78} - 18 ))
-    TITLE=" $CYAN$G_LOGO$NC ${BOLD}Linux-tools$NC"
-    [[ -z $FIT ]] || TITLE+=" $DIM$G_ARROW$NC $BOLD$FIT$NC"
-    return 0
+    local crumb=${1:-} room=${2:-${UI_W:-78}} label=Linux-tools prefix=''
+    if [[ -n $crumb ]]; then
+        label=$crumb
+        text_width "$crumb"
+        if (( WIDTH + 16 <= room )); then prefix="${DIM}Linux-tools $G_ARROW $NC"; fi
+    else
+        if (( ${MENU_PREVIEW:-0} )); then
+            label=只读预览
+            if (( room >= 23 )); then prefix="${BOLD}Linux-tools$NC   "; fi
+        fi
+        if [[ -n ${MENU_HOST:-} ]]; then
+            if (( room >= 32 )); then label+="   $MENU_HOST"
+            elif (( ! ${MENU_PREVIEW:-0} && room >= 21 )); then label=$MENU_HOST; fi
+        fi
+    fi
+    fit_line " $prefix$BOLD$label$NC" "$room"
+    TITLE=$FIT
 }
 
 # page <位置>：清屏，画出页面标题，用在每个功能开始时
@@ -176,16 +194,14 @@ page() {
     clear_screen
     term_size
     title_line "$1"
-    hr "$UI_W"
-    printf '%s\n%s\n\n' "$TITLE" "$HR"
+    printf '%s\n\n' "$TITLE"
 }
 
-# section <标题>：页面里的小标题，后面跟一条横线
+# 分段靠留白和字重，避免每个操作都横穿整屏。
 section() {
     term_size
-    text_width "$1"
-    hr $(( UI_W - WIDTH - 2 ))
-    printf '\n %s%s%s %s\n' "$BOLD" "$1" "$NC" "$HR"
+    fit_line "$1" $(( UI_W - 1 ))
+    printf '\n %s%s%s\n' "$BOLD" "$FIT" "$NC"
 }
 
 # kv <标签> <内容> [标签宽度]：一行 " 标签  内容"，标签暗色、按宽度对齐（内容可以带颜色），
@@ -264,47 +280,73 @@ pause() { printf '\n'; read_tty " ${DIM}按回车返回${NC} " || true; }
 
 # >>> lib/menu.sh >>>
 # menu_reset → menu_group / menu_item → menu_run <位置> <返回键> [默认编号]。
-# 列表位置与实际编号分开，分组、分隔行不会改变快捷键。
+# 物理行负责滚动。M_POS 只给实际选项计数，跳过分组、留白和返回键。
 menu_reset() {
-    M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=()
-    MENU_HEADER=(); MENU_HINT=''; MENU_HAS_HELP=0; MENU_TOP=0
-    MENU_SOURCE=''; MENU_SUMMARY=''; MENU_REFRESH=0
+    M_KIND=(); M_KEY=(); M_TITLE=(); M_STATUS=(); M_HELP=(); M_SHORT=(); M_BRIEF=(); M_POS=()
+    MENU_HEADER=(); MENU_HINT=''; MENU_HINT_SHORT=''; MENU_HINT_TINY=''
+    MENU_HOST=''; MENU_OS=''; MENU_SOURCE=''; MENU_SUMMARY=''; MENU_ALERT=''
+    MENU_HAS_HELP=0; MENU_PREVIEW=0; MENU_TOP=0; MENU_COUNT=0; MENU_REFRESH=0
     term_size
 }
-menu_group() {
-    M_KIND+=(H); M_KEY+=(''); M_TITLE+=("$1"); M_STATUS+=("${2:-}"); M_HELP+=('')
+menu_row() {
+    M_KIND+=("$1"); M_KEY+=("$2"); M_TITLE+=("$3"); M_STATUS+=("${4:-}")
+    M_HELP+=("${5:-}"); M_SHORT+=("${6:-$3}"); M_BRIEF+=("${7:-}"); M_POS+=("$MENU_COUNT")
 }
-menu_blank() { M_KIND+=(B); M_KEY+=(''); M_TITLE+=(''); M_STATUS+=(''); M_HELP+=(''); }
+menu_group() { menu_row H '' "$1" "${2:-}"; }
+menu_blank() { menu_row B '' ''; }
+# menu_item <键> <名称> [级别|状态] [说明] [短名称] [短说明]
 menu_item() {
-    M_KIND+=(I); M_KEY+=("$1"); M_TITLE+=("$2"); M_STATUS+=("${3:-}"); M_HELP+=("${4:-}")
-    [[ -z ${4:-} ]] || MENU_HAS_HELP=1
+    if [[ $1 != 0 ]]; then MENU_COUNT=$(( MENU_COUNT + 1 )); fi
+    if [[ -n ${4:-} || -n ${6:-} ]]; then MENU_HAS_HELP=1; fi
+    menu_row I "$@"
 }
 
-# 紧凑布局中把位置留给功能名称。状态图标和选中箭头在关闭颜色后依然有效。
+# 单一反色区覆盖整行，选中时保留风险符号。普通文本和无色模式靠箭头定位。
 menu_line() {
-    local i=$1 sel=$2 num title w=$TITLE_W detail gap=2 marker=' ' style=''
+    local i=$1 sel=$2 num title width gap=2 mark=' ' color='' stat=${M_STATUS[$1]} w
+    local detail='' name=${M_TITLE[$1]} side=''
+    STATUS_HIDDEN=0
     case ${M_KIND[i]} in
         B) LINE=''; return ;;
         H)
-            fit "${M_TITLE[i]}" $(( UI_W - 3 )); w=$(( WIDTH + 2 ))
-            LINE=" $CYAN$BOLD$FIT$NC "
-            if [[ -n ${M_STATUS[i]} ]] && (( UI_W - w > 14 )); then
-                fit "${M_STATUS[i]}" $(( UI_W - w - 3 ))
-                LINE+="$DIM$FIT$NC "; w=$(( w + WIDTH + 1 ))
+            fit "$name" $(( UI_W - 1 )); LINE=" $BOLD$CYAN$FIT$NC"; w=$WIDTH
+            if [[ -n $stat ]]; then
+                text_width "$stat"
+                if (( w + WIDTH + 4 <= UI_W )); then LINE+="   $DIM$stat$NC"; fi
             fi
-            hr $(( UI_W - w )); LINE+=$HR
             return ;;
     esac
-    (( UI_W < 48 )) && gap=1
-    if [[ -z ${M_STATUS[i]} ]] || (( UI_W < 30 )); then w=$(( UI_W - 6 - gap )); fi
-    fit "${M_TITLE[i]}" "$w"; title=$FIT
-    pad $(( w - WIDTH )); title+=$PAD
+    if (( UI_W < 47 )); then name=${M_SHORT[i]}; gap=1; fi
     printf -v num '%2s' "${M_KEY[i]}"
-    badge "${M_STATUS[i]}" $(( UI_W - w - 6 - gap ))
-    detail=$BADGE
-    if (( sel )); then marker=$G_SEL; style=$REV$BOLD; fi
-    pad "$gap"
-    LINE=" $CYAN$marker $style$num$NC $style$title$NC$PAD$detail"
+    if (( sel )); then mark=$G_SEL; elif [[ ${M_KEY[i]} == 0 ]]; then color=$DIM; fi
+    fit "$name" $(( UI_W - 6 )); title=$FIT; width=$WIDTH
+    w=$TITLE_W
+    (( w < width )) && w=$width
+    if [[ -n $stat ]]; then
+        # 不把长版本号或一句风险提示截成几段。放不下的状态由说明区接管。
+        badge "$stat"
+        if (( 6 + w + gap + BADGE_W <= UI_W )); then
+            pad $(( w - width + gap )); side=$PAD
+            if (( sel )); then detail=$BADGE_TEXT; else detail=$BADGE; fi
+            width=$(( w + gap + BADGE_W ))
+        else
+            STATUS_HIDDEN=1
+            if [[ $stat == warn\|* || $stat == danger\|* ]] && (( 8 + width <= UI_W && (!sel || !MENU_HAS_HELP) )); then
+                # 窄屏未选中行仍有警示。选中后由下方的完整警示接替。
+                local edge=$(( UI_W - 7 ))
+                if (( w + gap < edge )); then edge=$(( w + gap )); fi
+                pad $(( edge - width )); side=$PAD; width=$(( edge + 1 )); detail=$G_WARN
+                if (( ! sel )); then
+                    if [[ $stat == danger\|* ]]; then detail="$RED$detail$NC"; else detail="$YELLOW$detail$NC"; fi
+                fi
+            fi
+        fi
+    fi
+    LINE=" $mark $num $title$side$detail"
+    if (( sel )) && [[ -n $REV ]]; then
+        pad $(( UI_W - width - 6 )); LINE="$CYAN$REV$BOLD$LINE$PAD$NC"
+    elif [[ -n $color ]]; then LINE="$color$LINE$NC"; fi
+    return 0
 }
 
 menu_find() {
@@ -317,70 +359,136 @@ menu_find() {
     return 1
 }
 
-# 将所有动态行限制在一行内，避免窄窗口换行把操作栏挤出屏幕。
+# 标题与当前位置。大屏保留系统与来源，只有滚动时才需要序号。
+menu_heading() {
+    local crumb=$1 pos=${2:-} right='' w=0
+    if [[ -z $crumb ]] && (( UI_W >= 47 )); then
+        right=$MENU_OS
+        if (( UI_W >= 60 )) && [[ -n $MENU_SOURCE ]]; then right+="   $MENU_SOURCE"; fi
+        fit "$right" $(( UI_W - 34 )); right=$FIT
+    fi
+    if [[ -n $pos ]]; then right="${right:+$right   }$pos"; fi
+    if [[ -n $right ]]; then text_width "$right"; w=$((WIDTH + 1)); fi
+    title_line "$crumb" $(( UI_W - w - 1 ))
+    if [[ -n $right ]]; then
+        pad $(( UI_W - WIDTH - w )); TITLE+="$PAD$DIM$right$NC"
+    fi
+}
+
+# 完整说明始终可用，不会触发功能或第三方下载。
+menu_details() {
+    local i=$1
+    printf ' %s%s%s  %s%s%s\n' "$CYAN" "${M_KEY[i]}" "$NC" "$BOLD" "${M_TITLE[i]}" "$NC"
+    if [[ -n ${M_STATUS[i]} ]]; then
+        badge "${M_STATUS[i]}" 4096
+        printf ' %s\n' "$BADGE"
+    fi
+    if [[ -n ${M_HELP[i]} ]]; then printf ' %s\n' "${M_HELP[i]}"; fi
+}
+
+menu_help() {
+    printf '\033[?25h'
+    page '项目说明'
+    menu_details "$1"
+    pause
+    printf '\033[?25l'
+}
+
+menu_note() {
+    local i=$1 hidden=$2 stat=${M_STATUS[$1]} note=${M_HELP[$1]} prefix=$G_ARROW color=$CYAN
+    local brief=${M_BRIEF[$1]} text=${stat#*|} max=$(( UI_W - 3 ))
+    [[ -n $note ]] || note=${M_TITLE[i]}
+    if [[ -n $brief ]]; then
+        text_width "$note"
+        if (( WIDTH > max )); then note=$brief; fi
+    fi
+    if (( hidden )) && [[ -n $text ]]; then
+        if [[ $stat == warn\|* || $stat == danger\|* ]]; then
+            color=$YELLOW; prefix=$G_WARN
+            [[ $stat == danger\|* ]] && color=$RED
+        fi
+        # 清理复选框的短说明已包含风险或容量，其余优先保留隐藏的风险状态。
+        if [[ $note != *"$text"* && -z $MENU_HINT ]]; then
+            text_width "$text  $note"
+            if (( WIDTH <= max )); then note="$text  $note"
+            elif [[ $prefix == "$G_WARN" || -z $brief ]]; then note=$text
+            fi
+        fi
+    fi
+    fit "$note" "$max"
+    NOTE=" $color$prefix$NC $FIT"
+}
+
+# 按整组按键缩减提示，避免把单个操作或快捷键截断。
+menu_hint() {
+    local crumb=$1 buf=$2 msg=$3 action=打开 hint short tiny max=$(( UI_W - 1 ))
+    if [[ -n $msg ]]; then
+        fit "$msg" $(( max - 2 )); HINT="$RED$G_ERR $FIT$NC"; return
+    elif [[ $buf == invalid ]]; then
+        HINT="$RED$G_ERR 编号无效，请重输$NC"; return
+    elif [[ -n $buf ]]; then
+        if [[ $buf == 0 && -z $crumb ]]; then action=退出; else action=确认; fi
+        hint="编号 $buf   Enter $action   Esc 清除"; short="$buf  回车$action  Esc 清除"; tiny="$buf 回车$action"
+    elif [[ -n $MENU_HINT ]]; then
+        hint=$MENU_HINT; short=${MENU_HINT_SHORT:-$hint}; tiny=${MENU_HINT_TINY:-$short}
+    elif [[ -z $crumb ]]; then
+        (( MENU_PREVIEW )) && action=说明
+        hint="$G_UPDN 选择   Tab 换组   数字直达   Enter $action   ? 详情   r 刷新   0/q 退出"
+        short="$G_UPDN 选  回车$action  ? 详情  0/q 退出"; tiny="回车$action  ? 详情 0/q退"
+    else
+        hint="$G_UPDN 选择   Enter 确认   ? 详情   Esc 返回"
+        short="$G_UPDN 选  回车确认  ? 详情  Esc 返回"; tiny="回车确认  Esc 返回"
+    fi
+    text_width "$hint"; if (( WIDTH > max )); then hint=$short; fi
+    text_width "$hint"; if (( WIDTH > max )); then hint=$tiny; fi
+    fit "$hint" "$max"; HINT="$DIM$FIT$NC"
+}
+
+# 列表滚动不带走标题、选中项说明和按键。一次写出一帧，末列留空。
 menu_draw() {
-    local crumb=$1 sel=$2 buf=$3 msg=$4 n=${#M_KIND[@]} out='' i end h caption='' hint lead
+    local crumb=$1 sel=$2 buf=$3 msg=$4 n=${#M_KIND[@]} out='' i end h pos='' hidden=0
     local -a headers=("${MENU_HEADER[@]}")
     term_size
     local room=$(( TERM_ROWS - 2 - MENU_HAS_HELP ))
-    if [[ -z $crumb && -n $MENU_SUMMARY ]] && (( room < n + ${#headers[@]} )); then
-        headers=("$MENU_SUMMARY")
+    if [[ -z $crumb ]]; then
+        headers=()
+        if (( UI_W >= 47 )) && [[ -n $MENU_SUMMARY ]]; then headers+=("$MENU_SUMMARY"); fi
+        if [[ -n $MENU_ALERT ]]; then headers=("$MENU_ALERT" "${headers[@]}"); fi
+        if (( UI_W >= 64 && room >= n + ${#headers[@]} + ${#MENU_HEADER[@]} + 1 )); then
+            headers+=("${MENU_HEADER[@]}")
+        fi
     fi
     local hdr=${#headers[@]}
-    (( hdr > room - 3 )) && hdr=$(( room - 3 ))
+    (( hdr > room - 2 )) && hdr=$(( room - 2 ))
     (( hdr < 0 )) && hdr=0
     h=$(( room - hdr )); (( h > n )) && h=$n; (( h < 1 )) && h=1
-    # 选中首项时尽量保留它上面的组名。滚回较大的窗口时消除底部空白。
-    (( sel < MENU_TOP )) && MENU_TOP=$sel
+    if (( sel < MENU_TOP )); then MENU_TOP=$sel; fi
+    # 换组或按编号跳转后为下一项留一行，避免选中项始终贴着说明区。
+    if (( h > 2 && sel >= MENU_TOP + h - 1 )); then MENU_TOP=$(( sel - h + 2 ))
+    elif (( sel >= MENU_TOP + h )); then MENU_TOP=$(( sel - h + 1 )); fi
     if (( MENU_TOP > 0 && sel - MENU_TOP + 1 < h )) && [[ ${M_KIND[MENU_TOP-1]} == H ]]; then
         MENU_TOP=$(( MENU_TOP - 1 ))
     fi
-    (( sel >= MENU_TOP + h )) && MENU_TOP=$(( sel - h + 1 ))
     (( MENU_TOP > n - h )) && MENU_TOP=$(( n - h ))
     (( MENU_TOP < 0 )) && MENU_TOP=0
     end=$(( MENU_TOP + h ))
-    if (( h < n )); then
-        (( MENU_TOP > 0 )) && caption+="$G_UP "
-        caption+="$(( MENU_TOP + 1 ))-$end/$n"
-        (( end < n )) && caption+=" $G_DOWN"
-    elif [[ -z $crumb && $UI_W -gt 50 ]]; then
-        caption='Tab 切换分组'
-    fi
-    title_line "$crumb"
-    text_width "$caption"; local cw=$WIDTH
-    fit_line "$TITLE" $(( UI_W - cw - 1 ))
-    lead=$FIT; pad $(( UI_W - WIDTH - cw - 1 ))
-    out=$'\033[H'"$lead$PAD$DIM$caption$NC$EL"$'\n'
+    if (( h < n )) && [[ ${M_KEY[sel]} != 0 ]]; then pos="${M_POS[sel]}/$MENU_COUNT"; fi
+    menu_heading "$crumb" "$pos"
+    out=$'\033[H'"$TITLE$EL"$'\n'
     for (( i = 0; i < hdr; i++ )); do
         fit_line "${headers[i]}"; out+="$FIT$EL"$'\n'
     done
     for (( i = MENU_TOP; i < end; i++ )); do
         menu_line "$i" $(( i == sel )); out+="$LINE$EL"$'\n'
+        if (( i == sel )); then hidden=$STATUS_HIDDEN; fi
     done
     if (( MENU_HAS_HELP )); then
-        local note=${M_HELP[sel]:-${M_TITLE[sel]}}
-        if (( UI_W < 48 )) && [[ ${M_STATUS[sel]} == warn\|* || ${M_STATUS[sel]} == danger\|* ]]; then
-            note="$G_WARN ${M_STATUS[sel]#*|}  $note"
-        fi
-        fit_line "$note" $(( UI_W - 3 ))
-        out+=" $CYAN$G_ARROW$NC $FIT$EL"$'\n'
+        if (( room > hdr + h )); then out+="$EL"$'\n'; fi
+        menu_note "$sel" "$hidden"
+        out+="$NOTE$EL"$'\n'
     fi
-    if [[ -n $msg ]]; then
-        hint="$RED$G_ERR $msg$NC"
-    elif [[ -n $buf ]]; then
-        hint="编号 $BOLD$CYAN$buf$NC  Enter 确认  Esc 清除"
-    elif [[ -n $MENU_HINT ]]; then
-        hint=$MENU_HINT
-        if [[ $crumb == 系统清理 && $UI_W -lt 60 ]]; then hint="${MENU_HINT%% 项*} 项  空格选  回车确认  q 退出"; fi
-    elif [[ -z $crumb ]]; then
-        hint="$G_UPDN 选择   编号直达   Enter 打开   r 刷新   q 退出"
-        (( UI_W < 55 )) && hint='回车打开  q 退出  r 刷新  Tab 换组'
-    else
-        hint="$G_UPDN 选择   Enter 确认   Esc 返回"
-        (( UI_W < 40 )) && hint='回车确认  Esc 返回'
-    fi
-    fit_line "$hint" $(( UI_W - 1 ))
-    printf '%s %s%s%s%s\033[J' "$out" "$DIM" "$FIT" "$NC" "$EL"
+    menu_hint "$crumb" "$buf" "$msg"
+    printf '%s %s%s\033[J' "$out" "$HINT" "$EL"
 }
 
 read_key() {
@@ -403,6 +511,7 @@ read_key() {
         '') KEY=enter ;;
         $'\t') KEY=tab ;;
         ' ') KEY=space ;;
+        '?') KEY=help ;;
         $'\x7f'|$'\b') KEY=bs ;;
         k|K) KEY=up ;; j|J) KEY=down ;; q|Q) KEY=q ;;
         [a-zA-Z0-9]) KEY=${k,} ;; *) KEY=none ;;
@@ -435,6 +544,7 @@ menu_jump() {
 
 menu_run() {
     local crumb=$1 back=$2 def=${3:-} sel=-1 i buf='' msg='' n=${#M_KIND[@]} old_int
+    local origin=-1
     MENU_CHOICE=$back
     for (( i = 0; i < n; i++ )); do
         [[ ${M_KIND[i]} == I ]] || continue
@@ -465,22 +575,33 @@ menu_run() {
             end)  menu_move 0 -1; sel=$MOVED; buf='' ;;
             r) if [[ -z $crumb ]]; then MENU_REFRESH=1; MENU_CHOICE=${M_KEY[sel]}; break; fi ;;
             [0-9])
-                [[ $buf != 0 && $buf != c ]] || buf=''
+                [[ -n $buf ]] || origin=$sel
+                if [[ $buf == 0 || $buf == c || $buf == invalid ]]; then buf=''; fi
                 if (( ${#buf} < 12 )); then buf+=$KEY; else buf=invalid; fi
-                menu_find "$buf" && sel=$FOUND ;;
-            c) if menu_find c; then buf=c; sel=$FOUND; fi ;;
+                if menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
+            c)
+                if menu_find c; then
+                    [[ -n $buf ]] || origin=$sel
+                    buf=c; sel=$FOUND
+                fi ;;
             bs)
-                buf=${buf%?}
-                [[ -n $buf ]] && menu_find "$buf" && sel=$FOUND ;;
-            enter)
+                [[ -n $buf ]] || continue
+                if [[ $buf == invalid ]]; then buf=''; else buf=${buf%?}; fi
+                if [[ -n $buf ]] && menu_find "$buf"; then sel=$FOUND; else sel=$origin; fi ;;
+            enter|help)
+                if [[ $KEY == enter && -z $crumb && $buf == 0 ]]; then MENU_CHOICE=$back; break; fi
                 if [[ -n $buf ]]; then
-                    if ! menu_find "$buf"; then msg='编号无效，请重新选择'; buf=''; continue; fi
+                    if ! menu_find "$buf"; then
+                        # 不让非法多位编号的有效前缀成为下一次回车的默认动作。
+                        msg='编号无效，请重新选择'; buf=invalid; sel=$origin; continue
+                    fi
                     sel=$FOUND
                 fi
+                if [[ $KEY == help ]]; then menu_help "$sel"; buf=''; continue; fi
                 MENU_CHOICE=${M_KEY[sel]}; break ;;
             q) MENU_CHOICE=$back; break ;;
             esc)
-                if [[ -n $buf ]]; then buf=''
+                if [[ -n $buf ]]; then buf=''; sel=$origin
                 elif [[ -n $crumb ]]; then MENU_CHOICE=$back; break
                 fi ;;
         esac
@@ -489,21 +610,24 @@ menu_run() {
     if [[ -n $old_int ]]; then eval "$old_int"; else trap - INT; fi
 }
 
-# 普通模式保留终端滚动记录，输错编号时只重试提问。?编号 查看完整说明。
+# 普通模式保留滚动记录。打印完整状态，?编号 在原地显示说明。
 menu_plain() {
-    local crumb=$1 back=$2 i reply prompt='输入编号或 q 返回' small=0
+    local crumb=$1 back=$2 i reply prompt='输入编号，?编号 查看说明，q 返回'
     term_size
-    [[ -n $crumb ]] || prompt='输入编号，?编号 查看说明，r 刷新，q 退出'
-    (( UI_W < 30 )) && small=1
-    title_line "$crumb"; hr "$UI_W"
-    printf '%s\n%s\n' "$TITLE" "$HR"
+    [[ -n $crumb ]] || prompt='输入编号，?编号 查看说明，r 刷新，0/q 退出'
+    menu_heading "$crumb"
+    printf '%s\n' "$TITLE"
+    if [[ -n $MENU_ALERT ]]; then printf '%s\n' "$MENU_ALERT"; fi
+    if [[ -n $MENU_SUMMARY ]]; then printf '%s\n' "$MENU_SUMMARY"; fi
     if (( ${#MENU_HEADER[@]} )); then printf '%s\n' "${MENU_HEADER[@]}"; fi
     for (( i = 0; i < ${#M_KIND[@]}; i++ )); do
-        if (( small )) && [[ ${M_KIND[i]} == I ]]; then
+        if [[ ${M_KIND[i]} == H ]]; then printf '\n'; fi
+        if (( UI_W < 47 )) && [[ ${M_KIND[i]} == I ]]; then
             printf ' %2s  %s\n' "${M_KEY[i]}" "${M_TITLE[i]}"
             [[ -z ${M_STATUS[i]} ]] || printf '     %s\n' "${M_STATUS[i]#*|}"
         else
             menu_line "$i" 0; printf '%s\n' "$LINE"
+            if (( STATUS_HIDDEN )); then printf '      %s\n' "${M_STATUS[i]#*|}"; fi
         fi
         if [[ -n $crumb && -n ${M_HELP[i]:-} ]]; then printf '      %s%s%s\n' "$DIM" "${M_HELP[i]}" "$NC"; fi
     done
@@ -511,10 +635,10 @@ menu_plain() {
         read_tty " $prompt: " || { MENU_CHOICE=$back; return; }
         reply=$READ_LINE
         [[ -n $reply ]] || continue
-        [[ $reply == [qQ] ]] && { MENU_CHOICE=$back; return; }
+        if [[ $reply == [qQ] || ( -z $crumb && $reply =~ ^0+$ ) ]]; then MENU_CHOICE=$back; return; fi
         if [[ -z $crumb && $reply == [rR] ]]; then MENU_REFRESH=1; return; fi
         if [[ $reply == \?* ]] && menu_find "${reply:1}"; then
-            printf ' %s  %s\n' "${M_TITLE[FOUND]}" "${M_HELP[FOUND]:-${M_STATUS[FOUND]#*|}}"
+            menu_details "$FOUND"
         elif menu_find "$reply"; then
             MENU_CHOICE=${M_KEY[FOUND]}; return
         else
@@ -884,10 +1008,10 @@ status_header() {
 interactive_install() {
     local crumb="Docker $G_ARROW 安装 / 升级"
     menu_reset
-    MENU_HEADER=(" 从哪个软件源安装？已安装时会升级到最新版。")
-    menu_item 1 "Docker 官方源" "info|download.docker.com"
-    menu_item 2 "阿里云镜像"    "info|国内服务器推荐"
-    menu_item 3 "清华大学镜像"  "info|mirrors.tuna.tsinghua.edu.cn"
+    MENU_HEADER=(" 已安装时会升级到最新版。请选择软件源。")
+    menu_item 1 "Docker 官方源" "info|直接下载" "从 download.docker.com 安装 Docker 和 Compose。" "Docker 官方源" "download.docker.com"
+    menu_item 2 "阿里云镜像" "info|国内推荐" "从 mirrors.aliyun.com 安装，推荐国内服务器使用。" "阿里云镜像" "mirrors.aliyun.com"
+    menu_item 3 "清华大学镜像" "info|国内镜像" "从 mirrors.tuna.tsinghua.edu.cn 安装 Docker 和 Compose。" "清华大学镜像" "使用清华镜像源"
     menu_blank
     menu_item 0 "返回"
     menu_run "$crumb" 0 1
@@ -907,11 +1031,11 @@ menu() {
         menu_reset
         status_header
         if docker_installed; then
-            menu_item 1 "升级 Docker" "info|安装最新版 Docker + Compose"
-            menu_item 2 "卸载"        "warn|可选是否删除镜像和数据"
+            menu_item 1 "升级 Docker" "info|最新版" "选择软件源，将 Docker 和 Compose 插件升级到最新版。" "升级 Docker" "同时升级 Compose"
+            menu_item 2 "卸载 Docker" "warn|容器会停止" "容器会停止。可选永久删除镜像、容器和数据卷，默认保留。" "卸载 Docker" "容器停机，数据可删"
         else
-            menu_item 1 "安装 Docker" "info|Docker + Compose 插件，可选国内镜像"
-            menu_item 2 "检查卸载残留" "info|逐项确认，默认保留"
+            menu_item 1 "安装 Docker" "info|含 Compose" "安装 Docker 和 Compose 插件，可选国内镜像源。" "安装 Docker" "可选国内镜像源"
+            menu_item 2 "检查卸载残留" "info|默认保留" "逐项确认是否删除残留数据、配置和软件源，默认保留。" "检查卸载残留" "逐项确认，默认保留"
         fi
         menu_blank
         menu_item 0 "$BACK_LABEL"

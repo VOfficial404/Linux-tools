@@ -319,17 +319,17 @@ menu() {
         menu_reset
         status_header
         if [[ -e $SWAPFILE ]]; then
-            menu_item 1 "调整 swap 大小" "info|重新创建 $SWAPFILE"
-            menu_item 2 "删除 swap"      "info|只删 $SWAPFILE，分区和 zram 不动"
+            menu_item 1 "调整 swap 大小" "info|重建文件" "将重建 $SWAPFILE，先准备新文件再切换。" "调整 swap 大小" "重建 $SWAPFILE"
+            menu_item 2 "删除 swap" "info|仅文件" "只删除 $SWAPFILE，不影响 swap 分区和 zram。" "删除 swap" "仅删 $SWAPFILE"
         else
             if rec=$(recommend_mb); then
-                menu_item 1 "添加 swap" "info|建议 $(human_mb "$rec")"
+                menu_item 1 "添加 swap" "info|建议 $(human_mb "$rec")" "创建并启用 $SWAPFILE，写入 /etc/fstab 以便开机启用。" "添加 swap" "创建并设为开机启用"
             else
-                menu_item 1 "添加 swap" "warn|无法读取内存大小"
+                menu_item 1 "添加 swap" "warn|内存未知" "无法读取内存大小，暂时无法计算建议容量。" "添加 swap" "无法读取内存大小"
             fi
-            menu_item 2 "删除 swap"      "off|没有 $SWAPFILE"
+            menu_item 2 "删除 swap" "off|文件不存在" "未找到 $SWAPFILE，仍可检查开机挂载记录。" "删除 swap" "可检查挂载记录"
         fi
-        menu_item 3 "设置 swappiness" "info|当前 $(cat /proc/sys/vm/swappiness 2>/dev/null || echo 未知)"
+        menu_item 3 "设置 swappiness" "info|当前 $(cat /proc/sys/vm/swappiness 2>/dev/null || echo 未知)" "调整系统使用交换空间的倾向，范围 0 到 100。" "" "范围 0 到 100"
         menu_blank
         menu_item 0 "$BACK_LABEL"
         menu_run "Swap 管理" 0 "$last"

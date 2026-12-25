@@ -289,7 +289,7 @@ scan_orphans() {
     done <<<"$simulation"
     if (( ${#ORPHANS[@]} )); then
         add_item orphans "不再需要的依赖包" "${#ORPHANS[@]} 个，约 $(human_kb "$(pkgs_kb "${ORPHANS[@]}")")" 1 1 \
-            "apt-get autoremove --purge（apt 自身也可能顺带清理部分旧内核）"
+            "可能一并删除部分旧内核。执行 apt-get autoremove --purge"
     else
         add_item orphans "不再需要的依赖包" "没有" 0 0 ""
     fi
@@ -316,7 +316,7 @@ scan_journal() {
     if command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
         local usage
         usage=$(LC_ALL=C journalctl --disk-usage 2>/dev/null | sed -n 's/.*take up \([^ ]*\) .*/\1/p')
-        add_item journal "systemd 日志" "当前占用 ${usage:-未知}" 1 1 "按保留天数和总大小收缩，下一步可修改"
+        add_item journal "systemd 日志" "当前占用 ${usage:-未知}" 1 1 "下一步设置 systemd 日志保留天数和大小上限"
     else
         add_item journal "systemd 日志" "系统未以 systemd 运行" 0 0 ""
     fi
@@ -352,7 +352,7 @@ scan_truncate() {
     kb=$(find "${ACTIVE_LOG_FIND[@]}" -printf '%s\n' | bytes_to_kb) || return 1
     if (( kb > 0 )); then
         add_item truncate "清空当前日志文件" "约 $(human_kb "$kb")" 0 1 \
-            "把 *.log、syslog 等清零（文件保留）。排查问题要用的记录会一起没掉，默认不选"
+            "清空后丢失排障记录。保留 *.log、syslog 等文件，默认不选"
     else
         add_item truncate "清空当前日志文件" "没有" 0 0 ""
     fi
@@ -361,7 +361,7 @@ step_truncate() { run find "${ACTIVE_LOG_FIND[@]}" -exec truncate -s 0 -- {} +; 
 
 # ---- 7. 临时文件 -------------------------------------------------------------
 scan_tmp() {
-    local note="默认不选。无法识别所有在用文件，建议在服务空闲时执行。"
+    local note="可能误删在用文件，建议服务空闲时执行。默认不选。"
     (( TMP_IS_TMPFS )) && note+=" /tmp 是内存盘。"
     if command -v systemd-tmpfiles >/dev/null 2>&1; then
         TMP_POLICY=system
@@ -412,7 +412,7 @@ scan_usercache() {
     kb=$(du_kb "${CACHE_DIRS[@]}") || return 1
     if (( kb > 0 )); then
         add_item usercache "用户缓存 ~/.cache" "${#CACHE_DIRS[@]} 个用户，约 $(human_kb "$kb")" 0 1 \
-            "pip、npm、浏览器等缓存，可重新生成，但下次使用会变慢"
+            "缓存需重建，下次使用会变慢。包括 pip、npm、浏览器等缓存"
     else
         add_item usercache "用户缓存 ~/.cache" "没有" 0 0 ""
     fi
@@ -436,7 +436,7 @@ scan_docker() {
         local df
         df=$(docker system df --format '{{.Type}} {{.Reclaimable}}' 2>/dev/null |
              awk 'BEGIN { ORS = "" } { print (NR > 1 ? "；" : "") $0 }')
-        add_item docker "Docker" "可回收：${df:-未知}" 0 1 "下一步选择清理程度"
+        add_item docker "Docker" "可回收：${df:-未知}" 0 1 "会删除已停止的容器。下一步选择清理范围"
     fi
 }
 step_docker() {
@@ -488,29 +488,49 @@ toggle() {
     fi
 }
 
-# check_build <选中索引>：把清理项目放进菜单，顶部是系统概况和选中项的说明
+# 状态栏较窄时先显示容量。极窄屏没有状态栏，详情行保留容量或主要风险。
 check_build() {
-    local i sel=$1 box note
+    local i box level title detail note brief
     menu_reset
-    box=x; (( UNICODE )) && box=$G_OK
     for i in "${!ITEM_ID[@]}"; do
+        title=${ITEM_TITLE[i]}
+        detail=${ITEM_INFO[i]}
+        note=${ITEM_NOTE[i]}
+        case ${ITEM_ID[i]} in
+            orphans)   title=闲置依赖 ;;
+            aptcache)  title='APT 缓存' ;;
+            journal)   title=系统日志 ;;
+            rotated)   title=轮转日志 ;;
+            truncate)  title=当前日志 ;;
+            usercache) title=用户缓存 ;;
+        esac
         if (( ! ITEM_AVAIL[i] )); then
-            menu_item $(( i + 1 )) "[-] ${ITEM_TITLE[i]}" "off|${ITEM_INFO[i]}"
-        elif (( ITEM_ON[i] )); then
-            menu_item $(( i + 1 )) "[$box] ${ITEM_TITLE[i]}" "on|${ITEM_INFO[i]}"
+            box='[-]'; level=off; note=$detail; brief=$detail
         else
-            menu_item $(( i + 1 )) "[ ] ${ITEM_TITLE[i]}" "info|${ITEM_INFO[i]}"
+            box='[ ]'; level=info
+            if (( ITEM_ON[i] )); then box='[x]'; level=on; fi
+            brief=$detail
+            case ${ITEM_ID[i]} in
+                kernels|orphans|usercache)
+                    brief="约 ${detail##*约 }"
+                    if (( UI_W < 48 )); then detail=$brief; else detail="$brief  ${detail%%，*}"; fi ;;
+                journal) detail="占用${detail#当前占用}"; brief=$detail ;;
+            esac
+            case ${ITEM_ID[i]} in
+                orphans)   level=warn; brief='可能连带删除旧内核' ;;
+                truncate) level=danger; brief="清零 ${brief#约 }" ;;
+                tmp)       level=warn; brief='可能误删在用文件' ;;
+                docker)    level=warn; brief='删除已停止的容器' ;;
+                usercache) level=warn; brief="需重建 ${brief#约 }" ;;
+            esac
         fi
+        menu_item $(( i + 1 )) "$box ${ITEM_TITLE[i]}" "$level|$detail" "$note" "$box $title" "$brief"
     done
     MENU_HEADER=("${BANNER_ROWS[@]}")
-    note=${ITEM_NOTE[sel]}
-    (( ITEM_AVAIL[sel] )) || note=${ITEM_INFO[sel]}
-    [[ -n $note ]] || note=${ITEM_TITLE[sel]}
-    # 说明与当前选择关联，缩小时优先保留在列表下方。
-    M_HELP[sel]=$note
-    MENU_HAS_HELP=1
     count_on
-    MENU_HINT="已选 $COUNT 项 $G_DOT Space 勾选 $G_DOT a 全选 $G_DOT n 全不选 $G_DOT Enter 下一步 $G_DOT q 退出"
+    MENU_HINT="已选 $COUNT 项  空格或编号切换  a 全选  n 全不选  ? 详情  回车下一步  q 退出"
+    MENU_HINT_SHORT="已选$COUNT项  空格切换  回车下一步  q退"
+    MENU_HINT_TINY="选$COUNT 空格选 回车进 q退"
 }
 
 # 勾选列表：方向键移动，空格或编号勾选，a 全选，n 全不选，Enter 下一步，q / Esc 退出
@@ -535,6 +555,7 @@ choose_items() {
             down)  sel=$(( (sel + 1) % n )) ;;
             home|pgup) sel=0 ;;
             end|pgdn)  sel=$(( n - 1 )) ;;
+            help) menu_help "$sel" ;;
             space) toggle "$sel" ;;
             [1-9])
                 if (( KEY <= n )); then sel=$(( KEY - 1 )); toggle "$sel"; fi ;;
@@ -543,7 +564,7 @@ choose_items() {
             enter)
                 count_on
                 (( COUNT )) && break
-                MSG="还没有勾选任何项目（Space 勾选，q 退出）" ;;
+                MSG="请先按空格勾选" ;;
             q|esc) quit=1; break ;;
         esac
     done
@@ -558,17 +579,21 @@ choose_items() {
 
 # 没有方向键时（LT_PLAIN=1 或终端不支持）：输入编号切换
 show_menu() {
-    local i mark
-    section "可清理的项目"
+    local i mark indent
+    count_on
+    section "清理项目  已选 $COUNT 项"
+    printf ' [x] 已选  [-] 不可选\n'
+    indent='  '
+    (( UI_W < 60 )) && indent=$'\n   '
     for i in "${!ITEM_ID[@]}"; do
+        mark='[ ]'
         if (( ! ITEM_AVAIL[i] )); then
-            printf '  %s[-] %d  %s  %s%s\n' "$DIM" "$((i + 1))" "${ITEM_TITLE[i]}" "${ITEM_INFO[i]}" "$NC"
-            continue
+            mark="$DIM[-]$NC"
+        elif (( ITEM_ON[i] )); then
+            mark="$GREEN[x]$NC"
         fi
-        mark=' '
-        (( ITEM_ON[i] )) && mark="$GREEN$G_OK$NC"
-        printf '  [%s] %s%d%s  %s  %s%s%s\n' "$mark" "$CYAN" "$((i + 1))" "$NC" "${ITEM_TITLE[i]}" "$DIM" "${ITEM_INFO[i]}" "$NC"
-        [[ -n ${ITEM_NOTE[i]} ]] && printf '         %s%s%s\n' "$DIM" "${ITEM_NOTE[i]}" "$NC"
+        printf ' %s%d%s %s %s%s%s%s%s\n' "$CYAN" "$((i + 1))" "$NC" "$mark" "${ITEM_TITLE[i]}" "$indent" "$DIM" "${ITEM_INFO[i]}" "$NC"
+        [[ -z ${ITEM_NOTE[i]} ]] || printf '   %s\n' "${ITEM_NOTE[i]}"
     done
 }
 
@@ -576,14 +601,14 @@ choose_items_plain() {
     local input tok i toks total=${#ITEM_ID[@]}
     while true; do
         show_menu
-        printf '\n %s输入编号切换选中（可输入多个，如 "5 8"），a 全选，n 全不选，回车下一步，q 退出%s\n' "$DIM" "$NC"
+        printf '\n %s编号切换，可输入 5 8\n a 全选  n 全不选\n 回车下一步  q 退出%s\n' "$DIM" "$NC"
         read_tty ' > ' || READ_LINE=q
         input=$READ_LINE
         case "$input" in
             '')
                 count_on
                 (( COUNT )) && return
-                warn "还没有勾选任何项目" ;;
+                warn "请先输入编号勾选" ;;
             q|Q)  info " 已退出，没有做任何修改。"; exit 0 ;;
             a|A)  set_all 1 ;;
             n|N)  set_all 0 ;;
@@ -647,22 +672,24 @@ configure_selected() {
     fi
     if is_on journal; then
         section "systemd 日志"
-        JOURNAL_KEEP_DAYS=$(ask_cleanup_number "保留最近几天（0 不限天数）" "$JOURNAL_KEEP_DAYS" 213503982) || return 2
-        JOURNAL_MAX_SIZE=$(ask_cleanup_number "总大小上限（100、100m、1GB，默认 M，0 不限）" "$JOURNAL_MAX_SIZE" size) || return 2
+        printf '   0 表示该项不限\n   大小默认 M，可填 100m 或 1GB\n'
+        JOURNAL_KEEP_DAYS=$(ask_cleanup_number "保留天数" "$JOURNAL_KEEP_DAYS" 213503982) || return 2
+        JOURNAL_MAX_SIZE=$(ask_cleanup_number "总大小上限" "$JOURNAL_MAX_SIZE" size) || return 2
     fi
     if is_on tmp && [[ $TMP_POLICY == files ]]; then
         section "临时文件"
-        TMP_MAX_AGE_DAYS=$(ask_cleanup_number "访问、修改和状态变更均超过几天（0 仍需满一天）" "$TMP_MAX_AGE_DAYS" 106751991167300) || return 2
+        printf '   访问、修改和状态变更\n   均须超过指定天数\n   填 0 仍需满一天\n'
+        TMP_MAX_AGE_DAYS=$(ask_cleanup_number "超过几天" "$TMP_MAX_AGE_DAYS" 106751991167300) || return 2
     fi
     if is_on docker; then
-        section "Docker 清理程度"
-        printf '   %s1%s  停止的容器、未使用的网络、悬空镜像、构建缓存 %s（保留卷）%s\n' "$CYAN" "$NC" "$DIM" "$NC"
-        printf '   %s2%s  再加上所有没被容器使用的镜像 %s（之后需要重新拉取）%s\n' "$CYAN" "$NC" "$DIM" "$NC"
-        printf '   %s3%s  再加上未使用的匿名卷 %s（数据会永久丢失）%s\n' "$CYAN" "$NC" "$RED" "$NC"
-        DOCKER_LEVEL=$(ask_value "请选择 1、2 或 3" "$DOCKER_LEVEL" '^[123]$') || return 2
-        if [[ $DOCKER_LEVEL == 3 ]] && ! ask_yn "清理后未被引用的匿名卷可能永久丢失，确定吗？" n; then
+        section "Docker 清理范围"
+        printf '   %s1%s  停止的容器、闲置网络、\n      悬空镜像、构建缓存 %s（保留卷）%s\n' "$CYAN" "$NC" "$DIM" "$NC"
+        printf '   %s2%s  另删所有未使用的镜像\n      %s之后需重新拉取%s\n' "$CYAN" "$NC" "$DIM" "$NC"
+        printf '   %s3%s  另删未使用的匿名卷\n      %s数据会永久丢失%s\n' "$CYAN" "$NC" "$RED" "$NC"
+        DOCKER_LEVEL=$(ask_value "选择 1/2/3" "$DOCKER_LEVEL" '^[123]$') || return 2
+        if [[ $DOCKER_LEVEL == 3 ]] && ! ask_yn "未引用的匿名卷可能永久丢失。删除匿名卷吗？" n; then
             DOCKER_LEVEL=2
-            info "   已改为程度 2，保留数据卷。"
+            info "   已改选 2，保留数据卷。"
         fi
     fi
     return 0
@@ -670,7 +697,11 @@ configure_selected() {
 
 show_plan() {
     local i id extra
-    section "即将执行"
+    if (( ${DRY_RUN:-0} )); then
+        section "预演清单"
+    else
+        section "清理清单"
+    fi
     for i in "${!ITEM_ID[@]}"; do
         (( ITEM_ON[i] )) || continue
         id=${ITEM_ID[i]}; extra=''
@@ -682,6 +713,9 @@ show_plan() {
                 else
                     extra+="，上限 $JOURNAL_MAX_SIZE"
                 fi ;;
+            truncate) extra='保留文件，清空后丢失排障记录' ;;
+            usercache) extra='缓存需重建，下次使用会变慢' ;;
+            orphans) extra='可能一并删除部分旧内核' ;;
             tmp)
                 extra='/tmp、/var/tmp，无法识别所有在用文件。'
                 if [[ $TMP_POLICY == system ]]; then
@@ -694,7 +728,9 @@ show_plan() {
                 if [[ $DOCKER_LEVEL == 1 ]]; then extra+='、悬空镜像'; else extra+='、所有闲置镜像'; fi
                 if [[ $DOCKER_LEVEL == 3 ]]; then extra+='、闲置匿名卷（不可恢复）'; fi ;;
         esac
-        printf ' %s%s%s %s%s\n' "$CYAN" "$G_SEL" "$NC" "${ITEM_TITLE[i]}" "${extra:+  $DIM$extra$NC}"
+        printf ' %s%s%s %s\n' "$CYAN" "$G_SEL" "$NC" "${ITEM_TITLE[i]}"
+        [[ -z ${ITEM_INFO[i]:-} ]] || printf '   %s%s%s\n' "$DIM" "${ITEM_INFO[i]}" "$NC"
+        [[ -z $extra ]] || printf '   %s\n' "$extra"
     done
 }
 
@@ -760,11 +796,13 @@ main() {
     printf '\n%s\n' "$HR"
     if (( DRY_RUN )); then
         label=已预演
-        info "DRY-RUN 结束，没有做任何修改。"
+        info "DRY-RUN 预演结束，未做修改。"
     else
         end_avail=$(disk_avail_kb) || end_avail=''
         if [[ $start_avail =~ ^[0-9]+$ && $end_avail =~ ^[0-9]+$ ]]; then
-            info "根分区可用空间（含同期其他活动）：$(human_kb "$start_avail") → $(human_kb "$end_avail")"
+            info "根分区可用空间（含同期其他活动）"
+            info "  清理前  $(human_kb "$start_avail")"
+            info "  清理后  $(human_kb "$end_avail")"
         fi
     fi
     info "$label $passed 项，跳过 $skipped 项，失败 $failed 项。"

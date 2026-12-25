@@ -315,10 +315,10 @@ configure() {
     done
 
     menu_reset
-    MENU_HEADER=(" 选择要配置的协议。重新配置会覆盖现有节点（原配置会先备份）。")
-    menu_item 1 "仅 AnyReality" "on|借用目标网站的证书，不需要域名，推荐"
-    menu_item 2 "仅 AnyTLS"     "info|自签证书，客户端需跳过证书验证"
-    menu_item 3 "双协议"        "info|AnyReality + AnyTLS 各一个端口"
+    MENU_HEADER=(" 重新配置会覆盖现有节点，原配置会先备份。")
+    menu_item 1 "仅 AnyReality" "on|推荐" "借用目标网站的证书，无需自备域名。" "仅 AnyReality" "无需自备域名"
+    menu_item 2 "仅 AnyTLS" "info|自签证书" "客户端需跳过证书验证，节点使用自签证书。" "仅 AnyTLS" "需跳过证书验证"
+    menu_item 3 "双协议" "info|两个端口" "AnyTLS 需跳过证书验证。AnyReality 和 AnyTLS 各用一个端口。" "双协议" "AnyTLS 跳过证书验证"
     menu_blank
     menu_item 0 "返回"
     menu_run "sing-box $G_ARROW 配置节点" 0 1
@@ -423,13 +423,13 @@ manage_service() {
     status_header
     if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
         def=3
-        menu_item 1 "启动" "off|已在运行"
-        menu_item 2 "停止" "warn|节点会断开"
+        menu_item 1 "启动服务" "off|运行中" "服务已在运行，选择后会启用开机自启。" "启动服务" "启用开机自启"
+        menu_item 2 "停止服务" "warn|会断开" "现有节点连接会断开，开机自启设置不变。" "停止服务" "节点连接会断开"
     else
-        menu_item 1 "启动" "info|并设为开机自启"
-        menu_item 2 "停止" "off|没有运行"
+        menu_item 1 "启动服务" "info|开机自启" "立即启动 sing-box，并设为开机自启。" "启动服务" "启动并设为自启"
+        menu_item 2 "停止服务" "off|未运行" "服务当前未运行，无需停止。" "停止服务" "当前无需停止"
     fi
-    menu_item 3 "重启" "info|重新加载配置"
+    menu_item 3 "重启服务" "info|短暂中断" "连接可能短暂中断，服务将重新加载配置。" "重启服务" "会断开并重载配置"
     menu_blank
     menu_item 0 "返回"
     menu_run "$crumb" 0 "$def"
@@ -507,23 +507,23 @@ menu() {
         nodes=$(node_summary)
         menu_group "节点"
         if [[ -n $nodes ]]; then
-            menu_item 1 "重新配置节点" "info|AnyReality / AnyTLS，会覆盖现有节点"
-            menu_item 2 "显示节点链接" "info|复制到客户端导入"
+            menu_item 1 "重新配置节点" "info|会覆盖" "会覆盖现有节点，原配置会先备份。可选 AnyReality 或 AnyTLS。" "重新配置节点" "先备份再覆盖节点"
+            menu_item 2 "显示节点链接" "info|含密码" "链接含密码，请妥善保管。复制整行导入客户端。" "显示节点链接" "含密码，请勿外泄"
         else
-            menu_item 1 "安装并配置节点" "info|AnyReality / AnyTLS，没装时先装 sing-box"
-            menu_item 2 "显示节点链接" "off|还没有配置"
+            menu_item 1 "安装并配置节点" "info|选择协议" "未安装时先安装 sing-box，再配置 AnyReality 或 AnyTLS。" "安装并配置节点" "先安装再选择协议"
+            menu_item 2 "显示节点链接" "off|未配置" "请先配置节点，再查看客户端导入链接。" "显示节点链接" "请先配置节点"
         fi
         menu_group "服务"
         if (( installed )); then
-            menu_item 3 "启动 / 停止 / 重启" ""
-            menu_item 4 "状态和日志"         "info|最近 50 行"
-            menu_item 5 "升级 sing-box"      "info|官方 apt 源，当前 $(sb_version)"
-            menu_item 6 "卸载"               "warn|可选是否保留配置"
+            menu_item 3 "服务管理" "" "启动、停止或重启 sing-box。停止或重启会中断连接。" "服务管理" "停止或重启会断线"
+            menu_item 4 "状态和日志" "info|最近 50 行" "查看服务状态和最近 50 行日志。" "状态和日志" "查看最近 50 行日志"
+            menu_item 5 "升级 sing-box" "info|当前 $(sb_version)" "通过官方 apt 源升级 sing-box。" "升级 sing-box" "使用官方 apt 源"
+            menu_item 6 "卸载 sing-box" "warn|节点会断开" "节点会断开。可选删除配置、证书和节点信息，默认保留。" "卸载 sing-box" "会断线，配置可保留"
         else
-            menu_item 3 "启动 / 停止 / 重启" "off|未安装"
-            menu_item 4 "状态和日志"         "off|未安装"
-            menu_item 5 "只安装 sing-box"    "info|官方 apt 源，不配置节点"
-            menu_item 6 "检查卸载残留"       "info|逐项确认，默认保留"
+            menu_item 3 "服务管理" "off|未安装" "安装 sing-box 后可启动、停止或重启服务。" "服务管理" "请先安装 sing-box"
+            menu_item 4 "状态和日志" "off|未安装" "安装 sing-box 后可查看服务状态和最近 50 行日志。" "状态和日志" "请先安装 sing-box"
+            menu_item 5 "只安装 sing-box" "info|官方 apt 源" "从官方 apt 源安装 sing-box，不配置节点。" "只安装 sing-box" "不配置节点"
+            menu_item 6 "检查卸载残留" "info|默认保留" "逐项确认是否删除配置、证书、节点信息和软件源，默认保留。" "检查卸载残留" "逐项确认，默认保留"
         fi
         menu_blank
         menu_item 0 "$BACK_LABEL"

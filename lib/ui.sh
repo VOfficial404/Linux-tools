@@ -23,10 +23,10 @@ unset _probe
 
 if (( UNICODE )); then
     G_HR='─'; G_SEL='▸'; G_ON='●'; G_OFF='○'; G_WARN='▲'; G_OK='✓'; G_ERR='✗'
-    G_BAR='█'; G_BAR0='░'; G_DOT='·'; G_MORE='…'; G_UPDN='↑↓'; G_UP='↑'; G_DOWN='↓'; G_LOGO='◆'; G_ARROW='›'
+    G_BAR='█'; G_BAR0='░'; G_DOT='·'; G_MORE='…'; G_UPDN='↑↓'; G_ARROW='›'
 else
     G_HR='-'; G_SEL='>'; G_ON='*'; G_OFF='o'; G_WARN='!'; G_OK='+'; G_ERR='x'
-    G_BAR='#'; G_BAR0='.'; G_DOT='|'; G_MORE='..'; G_UPDN='Up/Down'; G_UP='^'; G_DOWN='v'; G_LOGO='#'; G_ARROW='>'
+    G_BAR='#'; G_BAR0='.'; G_DOT='|'; G_MORE='..'; G_UPDN='j/k'; G_ARROW='>'
 fi
 
 info() { printf '%s\n' "$*"; }
@@ -84,7 +84,7 @@ hr() { local n=$1; (( n < 0 )) && n=0; printf -v HR '%*s' "$n" ''; HR="$DIM${HR/
 # badge <状态> [最大宽度]：彩色状态放进 BADGE
 badge() {
     local level text max=${2:-200} g c
-    BADGE=''
+    BADGE=''; BADGE_TEXT=''; BADGE_W=0
     [[ -n $1 ]] || return 0
     if [[ $1 == *'|'* ]]; then level=${1%%|*}; text=${1#*|}; else level=info; text=$1; fi
     case $level in
@@ -96,7 +96,8 @@ badge() {
     esac
     (( max > 2 )) || return 0
     fit "$text" $(( max - 2 ))
-    BADGE="$c$g $FIT$NC"
+    BADGE_TEXT="$g $FIT"; BADGE_W=$(( WIDTH + 2 ))
+    BADGE="$c$BADGE_TEXT$NC"
 }
 
 # 窄窗口也按实际列数裁剪，末列留空，避免 SSH 终端自动换行。
@@ -111,7 +112,11 @@ term_size() {
     [[ $c =~ ^[1-9][0-9]{0,3}$ ]] || c=80
     TERM_ROWS=$r; TERM_COLS=$c
     UI_W=$(( c - 1 )); (( UI_W > 96 )) && UI_W=96
-    TITLE_W=$(( UI_W * 2 / 5 )); (( TITLE_W > 28 )) && TITLE_W=28
+    # 在窄屏中优先容纳完整的短名称，余下空间只放能读完的状态。
+    TITLE_W=26
+    (( UI_W < 64 )) && TITLE_W=22
+    (( UI_W < 47 )) && TITLE_W=17
+    (( UI_W < 35 )) && TITLE_W=13
     return 0
 }
 
@@ -124,12 +129,25 @@ fit_line() {
     return 0
 }
 
+# 标题与右侧位置共用一行。宽度不足时保留当前位置或预览标志。
 title_line() {
-    local label=${1:-${MENU_SOURCE:-系统工具}}
-    fit_line "$label" $(( ${UI_W:-78} - 18 ))
-    TITLE=" $CYAN$G_LOGO$NC ${BOLD}Linux-tools$NC"
-    [[ -z $FIT ]] || TITLE+=" $DIM$G_ARROW$NC $BOLD$FIT$NC"
-    return 0
+    local crumb=${1:-} room=${2:-${UI_W:-78}} label=Linux-tools prefix=''
+    if [[ -n $crumb ]]; then
+        label=$crumb
+        text_width "$crumb"
+        if (( WIDTH + 16 <= room )); then prefix="${DIM}Linux-tools $G_ARROW $NC"; fi
+    else
+        if (( ${MENU_PREVIEW:-0} )); then
+            label=只读预览
+            if (( room >= 23 )); then prefix="${BOLD}Linux-tools$NC   "; fi
+        fi
+        if [[ -n ${MENU_HOST:-} ]]; then
+            if (( room >= 32 )); then label+="   $MENU_HOST"
+            elif (( ! ${MENU_PREVIEW:-0} && room >= 21 )); then label=$MENU_HOST; fi
+        fi
+    fi
+    fit_line " $prefix$BOLD$label$NC" "$room"
+    TITLE=$FIT
 }
 
 # page <位置>：清屏，画出页面标题，用在每个功能开始时
@@ -137,16 +155,14 @@ page() {
     clear_screen
     term_size
     title_line "$1"
-    hr "$UI_W"
-    printf '%s\n%s\n\n' "$TITLE" "$HR"
+    printf '%s\n\n' "$TITLE"
 }
 
-# section <标题>：页面里的小标题，后面跟一条横线
+# 分段靠留白和字重，避免每个操作都横穿整屏。
 section() {
     term_size
-    text_width "$1"
-    hr $(( UI_W - WIDTH - 2 ))
-    printf '\n %s%s%s %s\n' "$BOLD" "$1" "$NC" "$HR"
+    fit_line "$1" $(( UI_W - 1 ))
+    printf '\n %s%s%s\n' "$BOLD" "$FIT" "$NC"
 }
 
 # kv <标签> <内容> [标签宽度]：一行 " 标签  内容"，标签暗色、按宽度对齐（内容可以带颜色），

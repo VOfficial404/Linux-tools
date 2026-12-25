@@ -32,55 +32,73 @@ bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/mai
 
 在 Debian 上用普通用户运行 `bash linux-tools.sh --preview` 或 `bash menu.sh --preview`。预览读取本机状态，回车只显示功能详情，不会安装、清理或下载第三方脚本。没有权限读取的服务状态可能显示为待确认。输出重定向时直接打印一次列表。
 
-下面是 80×24 终端的实际排版，主机与资源用量来自测试数据。
+下面两段来自菜单的真实输出，使用同一组演示数据。80×24 窗口可以看到全部 16 项工具。彩色终端使用青色整行反显，关闭颜色时仍有方向标记。
 
 ```text
- ◆ Linux-tools › 整合版  ·  demo                                  Tab 切换分组
- 内存 23%   磁盘 18%   负载 0.08   Debian GNU/Linux 12
- 系统维护 1-8 ─────────────────────────────────────────────────────────────────
- ▸  1 系统清理                        旧内核、日志、缓存、Docker
-    2 Swap 管理                     ● 2.0G · swappiness 10
-    3 XanMod 内核 + 网络优化        ○ 未安装
-    4 SSH 漏洞检查                    CVE-2024-6387 regreSSHion
-    5 SSH 禁止密码登录              ▲ 键盘交互已开启
-    6 修改主机名                      当前 demo
-    7 CVE-2026-98432                  9.8 分 · 检测 / 修复 / 缓解
-    8 CVE-2026-99288                  NoisyTCP · 检测 / 修复 / 缓解
- 软件与界面 9-13 ──────────────────────────────────────────────────────────────
-    9 sing-box 节点                 ○ 未安装
-   10 q（DNS 查询工具）             ○ 未安装
-   11 Go 语言                       ○ 未安装
-   12 Docker + Compose              ○ 未安装
-   13 SSH 登录面板（motd）          ○ 未安装
- 网络测试 14-16   从第三方下载 ────────────────────────────────────────────────
-   14 TcpQuality 网络质量             ibsgss/TcpQuality
-   15 NodeQuality 综合测试          ▲ 会上传结果
-   16 流媒体解锁检测                  1-stream/RegionRestrictionCheck
-    0 退出工具箱                      q
- › 先扫描每一项能释放多少空间，逐项勾选，确认后才删除；可以只预演
- ↑↓ 选择   编号直达   Enter 打开   r 刷新   q 退出
+ Linux-tools   demo                                         Debian 12   整合版
+ 内存 23%     磁盘 18%     负载 0.08
+ 系统维护
+ ▸  1 系统清理
+    2 Swap 管理                   ● 2.0G · swappiness 10
+    3 XanMod 内核与网络优化       ○ 未安装
+    4 OpenSSH 安全检查              只读
+    5 SSH 登录方式                ▲ 键盘交互已开启
+    6 修改主机名
+    7 TCP 握手安全检查
+    8 NoisyTCP 安全检查
+ 软件与工具
+    9 sing-box 节点               ○ 未安装
+   10 DNS 查询工具 q              ○ 未安装
+   11 Go 语言环境                 ○ 未安装
+   12 Docker + Compose            ○ 未安装
+   13 SSH 登录面板                ○ 未安装
+ 网络测试   第三方脚本
+   14 TCP 线路测试
+   15 节点综合测试                ▲ 上传 IP 和结果
+   16 流媒体解锁检测              ▲ 可能安装依赖
+
+ › 先扫描空间，再勾选清理项。可预演，确认后才删除。
+ ↑↓ 选择   Tab 换组   数字直达   Enter 打开   ? 详情   r 刷新   0/q 退出
 ```
 
-`●` 表示正常，`○` 表示未安装，`▲` 提醒留意当前状态或操作风险。底部显示选中项的用途。窗口较高时，顶部会展开内核、运行时长、脚本来源和资源占用条。
+缩到 36×10，选中第 15 项时显示如下。
+
+```text
+ demo                        15/16
+   11 Go 语言环境       ○ 未安装
+   12 Docker + Compose  ○ 未安装
+   13 SSH 登录面板      ○ 未安装
+ 网络测试   第三方脚本
+   14 TCP 线路测试
+ ▸ 15 节点综合测试
+   16 流媒体解锁        ▲
+ ▲ 上传 IP 和结果  默认取消
+ ↑↓ 选  回车打开  ? 详情  0/q 退出
+```
+
+右上角的 `15/16` 只统计工具。`●` 表示启用或正常，`○` 表示未启用或不可用，`▲` 表示需要留意的状态或风险。空间不足时，选中项的警告移到底部。按 `?` 查看完整说明，按回车回到刚才的位置。
+
+较高的窗口会多显示内核、运行时长、内存和磁盘用量及脚本来源。按 `r` 重新读取状态。
 
 ## 操作方式
 
 | 按键 | 作用 |
 |---|---|
 | `↑` `↓` 或 `k` `j` | 移动高亮，到头后从另一端继续 |
-| `Enter` | 打开高亮项目 |
+| `Enter` | 打开高亮项目。只读预览中仅查看说明 |
+| `?` | 查看当前项的状态和说明，不执行操作。按回车返回 |
 | `Tab` / `Shift+Tab` | 跳到下一组 / 上一组 |
 | `r` | 刷新主机与工具状态，不执行当前功能 |
 | `?编号` | 在普通模式查看说明，例如 `?15` |
 | 数字 | 输入编号后按 `Enter` 确认，`退格` 修改。`08` 和 `8` 选择同一项 |
 | `c` 或 `C` | 在带有「自定义参数」的菜单中选中此项，按 `Enter` 确认 |
 | `Home` `End` / `PgUp` `PgDn` | 跳到第一项、最后一项 / 一次移动 5 项 |
-| `Esc`、`←`、`q` | 子菜单里返回上一级；主菜单里按 `q` 退出 |
+| `Esc`、`←`、`q` | 子菜单里返回上一级。输入编号时 `Esc` 先取消输入。主菜单用 `q` 或 `0` 加回车退出 |
 | `Ctrl-C` | 结束当前功能（包括它运行的子脚本），回到主菜单；在主菜单里则直接退出 |
 
 普通提问回车采用方括号中的默认值。Ctrl-D 表示中断输入，不能代替回车同意。支持行编辑的终端可用方向键修改输入。
 
-窄屏按中文宽度截断，滚动时右上角标出可见行。主菜单低于 24 列或 6 行时改用编号输入。
+编号无效时，请重新输入或用方向键重新选择。连续按回车不会执行误输的第一位编号。进入菜单时若终端不足 24 列或 6 行，会自动使用编号输入模式。
 
 ## 功能一览
 
@@ -92,29 +110,29 @@ bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/mai
 |:-:|---|---|---|
 | 1 | 系统清理 | `Debian/clear.sh` | 扫描并列出每一项能释放多少空间，逐项勾选，确认后才删除。可以预演 |
 | 2 | Swap 管理 | `Debian/swap.sh` | 添加、调整、删除 `/swapfile`，设置 swappiness |
-| 3 | XanMod 内核 + 网络优化 | `Debian/xanmod-kernel.sh` | 按 CPU 指令集级别安装 XanMod 内核，开启 BBR 等网络参数。仅 x86_64 |
-| 4 | SSH 漏洞检查 | `ssh-check.sh` | 检查 sshd 是否受 regreSSHion（CVE-2024-6387）影响。只检查，不修改 |
-| 5 | SSH 禁止密码登录 | `Debian/ssh-keyonly.sh` | 只允许密钥登录，可以直接粘贴公钥添加，一键恢复 |
+| 3 | XanMod 内核与网络优化 | `Debian/xanmod-kernel.sh` | 按 CPU 指令集级别安装 XanMod 内核，开启 BBR 等网络参数。仅 x86_64 |
+| 4 | OpenSSH 安全检查 | `ssh-check.sh` | 检查 sshd 是否受 regreSSHion（CVE-2024-6387）影响。只检查，不修改 |
+| 5 | SSH 登录方式 | `Debian/ssh-keyonly.sh` | 只允许密钥登录，可以直接粘贴公钥添加，一键恢复 |
 | 6 | 修改主机名 | `Debian/hostname.sh` | 同步 `/etc/hosts`，防止 cloud-init 重启后改回 |
-| 7 | 内核漏洞 CVE-2026-98432 | `Debian/cve-2026-98432.sh` | 检测内核是否受这个 9.8 分的远程漏洞影响，升级修复，或先用 nftables 临时缓解 |
-| 8 | 内核漏洞 CVE-2026-99288 | `Debian/cve-2026-99288.sh` | NoisyTCP：检测内核和网卡是否满足远程宕机的条件，升级修复，或先关 SYN cookie / 改单接收队列临时缓解 |
+| 7 | TCP 握手安全检查 | `Debian/cve-2026-98432.sh` | 检查运行内核是否受 CVE-2026-98432 影响，升级修复，或先用 nftables 临时缓解 |
+| 8 | NoisyTCP 安全检查 | `Debian/cve-2026-99288.sh` | 检查内核和网卡是否满足 CVE-2026-99288 的触发条件，升级修复，或先关 SYN cookie / 改单接收队列临时缓解 |
 
-**软件与界面**
+**软件与工具**
 
 | 编号 | 功能 | 脚本 | 做什么 |
 |:-:|---|---|---|
-| 9 | sing-box | `Debian/singbox.sh` | 从官方 apt 源安装，配置 AnyTLS / AnyReality 节点并生成链接 |
-| 10 | q | `Debian/q.sh` | 添加官方 apt 源，安装 DNS 查询工具 [q](https://github.com/natesales/q) |
-| 11 | Go 语言 | `Debian/golong.sh` | 安装官方最新版或指定版本，带 sha256 校验 |
+| 9 | sing-box 节点 | `Debian/singbox.sh` | 从官方 apt 源安装，配置 AnyTLS / AnyReality 节点并生成链接 |
+| 10 | DNS 查询工具 q | `Debian/q.sh` | 添加官方 apt 源，安装 DNS 查询工具 [q](https://github.com/natesales/q) |
+| 11 | Go 语言环境 | `Debian/golong.sh` | 安装官方最新版或指定版本，带 sha256 校验 |
 | 12 | Docker + Compose | `Debian/docker.sh` | 从 Docker 官方源（或国内镜像）安装 Docker 和 Compose 插件 |
-| 13 | SSH 登录面板（motd） | `update-motd/` | SSH 登录时显示的 logo 和系统信息面板 |
+| 13 | SSH 登录面板 | `update-motd/` | SSH 登录时显示的 logo 和系统信息面板 |
 
-**第三方脚本**（不是本仓库的脚本，每次从上游下载最新版原样运行，详见 [14–16](#14-16-第三方脚本)）
+**网络测试**（运行时下载第三方脚本，详见 [14–16](#14-16-第三方脚本)）
 
 | 编号 | 功能 | 上游项目 | 注意 |
 |:-:|---|---|---|
-| 14 | TcpQuality | [ibsgss/TcpQuality](https://github.com/ibsgss/TcpQuality) | TCP 网络质量测试 |
-| 15 | NodeQuality | [LloydAsp/NodeQuality](https://github.com/LloydAsp/NodeQuality) | 硬件、IP 质量、网络、回程路由综合测试，**结果会上传** |
+| 14 | TCP 线路测试 | [ibsgss/TcpQuality](https://github.com/ibsgss/TcpQuality) | TCP 网络质量测试 |
+| 15 | 节点综合测试 | [LloydAsp/NodeQuality](https://github.com/LloydAsp/NodeQuality) | 硬件、IP 质量、网络、回程路由综合测试，**结果会上传** |
 | 16 | 流媒体解锁检测 | [1-stream/RegionRestrictionCheck](https://github.com/1-stream/RegionRestrictionCheck) | Netflix、Disney+、ChatGPT 等平台的地区解锁检测 |
 
 ## 功能说明
@@ -140,7 +158,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/mai
 
 日志保留天数和大小上限分别设为 `0` 时，会取消相应限制。两项都填 `0` 会跳过日志清理。清理结束会汇总成功、跳过、失败的项目。部分项目失败时其他独立项目仍会继续，进程返回非零。
 
-扫描完会出现一个勾选列表：`↑` `↓` 移动，`空格` 或数字键勾选，`a` 全选，`n` 全不选，`回车` 进入下一步，`q` 不做任何修改直接退出。列表下方会显示当前项目的说明，下一步还会列出将要执行的内容，确认后才开始删除。
+扫描完会出现一个勾选列表：`↑` `↓` 移动，`空格` 或数字键勾选，`a` 全选，`n` 全不选，`回车` 进入下一步，`q` 不做任何修改直接退出。`[x]` 表示已选，`[ ]` 表示未选，`[-]` 表示不可选。按 `?` 可查看选中项的说明。下一步会列出将要执行的内容，确认后才开始删除。
 
 ```bash
 sudo bash Debian/clear.sh             # 交互式清理
@@ -395,7 +413,7 @@ sudo bash Debian/docker.sh --uninstall                      # 卸载
 
 装好后，每次 SSH 登录会显示：
 
-- **logo**：4 种可选，彩色或黑白、40×20 或 32×16。安装前会先预览。彩色版需要终端支持 256 色。新文件安装成功后再清理其他标准 logo，包括对应的小写名称。自定义后缀的文件会保留。
+- **logo**：4 种可选，彩色或黑白、40×20 或 32×16。安装前会先预览。彩色版需要终端支持 256 色。新文件安装成功后再清理其他标准 logo，包括对应的小写名称。自定义后缀的文件会保留。单独选择「移除登录标志」后还需确认，直接按回车会取消。
 - **系统信息面板**（`25-sysinfo`）：系统版本、开机时长、负载、内存、交换、磁盘占用条、TCP 连接、网卡流量、最近 5 次 SSH 登录。在容器里会按 cgroup 限额显示内存和 CPU。
 
 隐藏默认内容时，先检查 `/etc/motd` 与独立备份 `/etc/motd.bak-linux-tools` 的内容一致。备份失败或冲突会中止。卸载时若已有新的非空登录信息，脚本会保留两个文件并提示手动核对。

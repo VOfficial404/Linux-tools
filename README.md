@@ -4,7 +4,7 @@
 ![bash 4+](https://img.shields.io/badge/bash-4%2B-4EAA25?logo=gnubash&logoColor=white)
 ![AI generated](https://img.shields.io/badge/AI%20generated-Claude%20%26%20GPT-8A63D2)
 
-面向 **Debian 12 / 13** 服务器的中文运维工具箱。16 项工具按系统维护、软件与界面、网络测试分组。
+面向 **Debian 12 / 13** 服务器的中文运维工具箱。16 项工具分为系统维护、软件与工具、网络测试三组。
 
 > [!WARNING]
 > **本仓库的脚本和文档由 AI（Claude 和 GPT）生成，非人工编写，可能存在错误。**
@@ -20,7 +20,7 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/VOfficial404/Linux-tools/main/menu.sh) --preview
 ```
 
-已有本地文件时运行 `bash linux-tools.sh --preview` 或 `bash menu.sh --preview`。80×24 窗口可以一屏显示全部选项。按 `Tab` 换组，`r` 刷新，`q` 退出。参见[菜单实景与按键](docs/README.md#菜单预览)。
+已有本地文件时运行 `bash linux-tools.sh --preview` 或 `bash menu.sh --preview`。80×24 窗口可以一屏看到 16 项工具。按 `Tab` 换组，`?` 查看详情，`r` 刷新，`q` 或 `0` 加回车退出。窄屏会显示当前编号和总数。参见[宽屏与窄屏实景](docs/README.md#菜单预览)。
 
 ### 直接运行，不在当前目录保存入口脚本
 
@@ -64,9 +64,11 @@ git clone https://github.com/VOfficial404/Linux-tools.git && cd Linux-tools && s
 
 ## 功能
 
-- **系统维护**：系统清理、Swap 管理、XanMod 内核 + 网络优化、SSH 漏洞检查、SSH 禁止密码登录、修改主机名、内核漏洞 CVE-2026-98432 检测与修复、内核漏洞 CVE-2026-99288（NoisyTCP）检测与修复
-- **软件与界面**：sing-box 节点、q（DNS 查询工具）、Go 语言、Docker + Compose、SSH 登录面板（motd）
-- **第三方脚本**（每次从上游下载原样运行）：TcpQuality、NodeQuality、流媒体解锁检测
+| 分组 | 工具 |
+|---|---|
+| 系统维护 · 1–8 | 系统清理、Swap 管理、XanMod 内核与网络优化、OpenSSH 安全检查、SSH 登录方式、修改主机名、TCP 握手安全检查、NoisyTCP 安全检查 |
+| 软件与工具 · 9–13 | sing-box 节点、DNS 查询工具 q、Go 语言环境、Docker + Compose、SSH 登录面板 |
+| 网络测试 · 14–16 | TCP 线路测试、节点综合测试、流媒体解锁检测。运行时下载第三方脚本，节点综合测试上传 IP 和结果前会要求确认，默认取消 |
 
 每一项的细节、单独运行子脚本的方法、常见问题和构建说明见 **[使用说明](docs/README.md)**。
 

@@ -106,9 +106,9 @@ choose_branch() {
     kv CPU级别 "$CPU_LEVEL ${DIM}（自动检测，决定安装哪个构建）$NC"; MENU_HEADER+=("$KV")
     kv 运行内核 "$cur"; MENU_HEADER+=("$KV")
     menu_group "选择内核分支"
-    menu_item 1 "LTS" "on|长期支持，推荐用于生产环境"
-    menu_item 2 "MAIN" "info|主线，最新特性"
-    menu_item 3 "RT" "info|实时内核，用于低延迟场景"
+    menu_item 1 "LTS 长期支持" "on|推荐" "需重启才能启用新内核。生产环境推荐此分支。" "LTS 长期支持" "需重启，生产推荐"
+    menu_item 2 "MAIN 主线" "info|最新特性" "需重启才能启用新内核。适合需要最新特性的系统。" "MAIN 主线" "需重启，提供新特性"
+    menu_item 3 "RT 实时内核" "info|低延迟" "需重启才能启用新内核。适合对延迟敏感的应用。" "RT 实时内核" "需重启，适合低延迟"
     menu_blank
     menu_item 0 "$BACK_LABEL"
     menu_run "安装 XanMod 内核" 0 1

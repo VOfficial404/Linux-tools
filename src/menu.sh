@@ -192,11 +192,7 @@ fetch_script() {
 
 # 子脚本输出前后的分隔线
 run_banner() {
-    local label=" $1 " w
-    term_size
-    text_width "$label"
-    hr $(( UI_W - WIDTH - 3 ))
-    printf '%s%s%s%s%s\n' "$DIM" "$G_HR$G_HR" "$label" "$NC" "$HR"
+    printf ' %s%s%s\n' "$DIM" "$1" "$NC"
 }
 
 # run_script [变量=值 ...] <相对路径> [参数...]
@@ -276,12 +272,13 @@ status_q() {
 }
 
 status_swap() {
-    local mb
-    mb=$(awk '/^SwapTotal:/ { print int($2 / 1024); exit }' /proc/meminfo)
+    local mb sw=''
+    mb=$(awk '/^SwapTotal:/ { print int($2 / 1024); exit }' /proc/meminfo 2>/dev/null)
     if (( ${mb:-0} > 0 )); then
-        printf 'on|%s %s swappiness %s' \
+        sw=$(cat /proc/sys/vm/swappiness 2>/dev/null) || sw=''
+        printf 'on|%s%s' \
             "$(awk -v m="$mb" 'BEGIN { if (m >= 1024) printf "%.1fG", m / 1024; else printf "%dM", m }')" \
-            "$G_DOT" "$(cat /proc/sys/vm/swappiness 2>/dev/null)"
+            "${sw:+ $G_DOT swappiness $sw}"
     else
         printf 'warn|未启用'
     fi
@@ -362,32 +359,10 @@ status_motd() {
 # -----------------------------------------------------------------------------
 # 主菜单
 # -----------------------------------------------------------------------------
-# cell <标签> <文字> <格宽>：固定宽度的一格（标签暗色），放进 CELL
-cell() {
-    fit "$2" $(( $3 - 7 ))
-    pad $(( $3 - 7 - WIDTH ))
-    CELL=" $DIM$1$NC  $FIT$PAD "
-}
-
-# usage_cell <标签> <百分比> <已用> <总量> <格宽> <条的格数>：带占用条的一格，放进 CELL
-usage_cell() {
-    local n=$6 text
-    text="$2% $3/$4"
-    bar "$2" "$n"
-    fit "$text" $(( $5 - 8 - n ))
-    pad $(( $5 - 8 - n - WIDTH ))
-    CELL=" $DIM$1$NC  $BAR $FIT$PAD "
-}
-
 main_header() {
-    local lw rw bn=10 mt=0 ma=0 dt=0 du=0 up=0 load ut a b c d e f hu ht
-    lw=$(( UI_W * 55 / 100 ))
-    rw=$(( UI_W - lw ))
-    (( rw < 30 )) && { lw=$UI_W; rw=$UI_W; }
-    (( rw < 34 )) && bn=6   # 两个占用条一样长
-
-    read -r mt ma < <(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { print t + 0, a + 0 }' /proc/meminfo 2>/dev/null)
-    read -r dt du < <(df -Pk / 2>/dev/null | awk 'NR == 2 { print $2 + 0, $3 + 0 }')
+    local mt=0 ma=0 dt=0 du=0 up=0 load ut hu ht mem disk mp='?' dp='?' kernel
+    read -r mt ma < <(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { printf "%.0f %.0f\n", t, (a == "" ? -1 : a) }' /proc/meminfo 2>/dev/null)
+    read -r dt du < <(df -Pk / 2>/dev/null | awk 'NR == 2 { printf "%.0f %.0f\n", $2, $3 }')
     up=$(awk '{ print int($1) }' /proc/uptime 2>/dev/null)
     load=$(awk '{ print $1 }' /proc/loadavg 2>/dev/null)
     up=${up:-0}
@@ -395,59 +370,59 @@ main_header() {
     elif (( up >= 3600 )); then ut="$(( up / 3600 )) 小时 $(( up % 3600 / 60 )) 分"
     else ut="$(( up / 60 )) 分钟"; fi
 
-    cell 系统 "$OS_NAME" "$lw"; a=$CELL
-    cell 主机 "$(hostname 2>/dev/null)${VIRT:+ $G_DOT $VIRT}" "$rw"; b=$CELL
-    cell 内核 "$(uname -r) $G_DOT $ARCH" "$lw"; c=$CELL
-    cell 运行 "$ut $G_DOT 负载 ${load:-?}" "$rw"; d=$CELL
-    human_kb $(( ${mt:-0} - ${ma:-0} )); hu=$HUMAN; human_kb "${mt:-0}"; ht=$HUMAN
-    usage_cell 内存 $(( ${mt:-0} ? (${mt:-0} - ${ma:-0}) * 100 / ${mt:-1} : 0 )) "$hu" "$ht" "$lw" "$bn"; e=$CELL
-    human_kb "${du:-0}"; hu=$HUMAN; human_kb "${dt:-0}"; ht=$HUMAN
-    usage_cell 磁盘 $(( ${dt:-0} ? ${du:-0} * 100 / ${dt:-1} : 0 )) "$hu" "$ht" "$rw" "$bn"; f=$CELL
-
-    if (( lw == UI_W )); then
-        MENU_HEADER=("$a" "$c" "$e" "$b" "$d" "$f")
-    else
-        MENU_HEADER=("$a$b" "$c$d" "$e$f")
+    MENU_SOURCE=在线版
+    if (( BUNDLED )); then MENU_SOURCE=整合版
+    elif [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then MENU_SOURCE=本地版; fi
+    MENU_HOST=$(hostname 2>/dev/null) || MENU_HOST=''
+    MENU_OS=$OS_NAME
+    if [[ $OS_ID == debian && $OS_NAME =~ ^Debian[[:space:]]GNU/Linux[[:space:]]([0-9]+) ]]; then
+        MENU_OS="Debian ${BASH_REMATCH[1]}"
     fi
-    cell 脚本 "$(script_source)" "$UI_W"
-    MENU_HEADER+=("$DIM${CELL//$NC/}$NC")
-    local mode='在线版' mp='?' dp='?' host
-    if (( BUNDLED )); then mode='整合版'; elif [[ -n $BASE_DIR && -f $BASE_DIR/$CLEAR ]]; then mode='本地版'; fi
-    host=$(hostname 2>/dev/null) || host=''
-    MENU_SOURCE="$mode${host:+  $G_DOT  $host}"
-    (( ${mt:-0} > 0 )) && mp="$(( (mt-ma)*100/mt ))%"
-    (( ${dt:-0} > 0 )) && dp="$(( du*100/dt ))%"
-    MENU_SUMMARY=" 内存 $mp   磁盘 $dp   负载 ${load:-?}   $OS_NAME"
-    if (( IS_CONTAINER )); then MENU_SUMMARY=" $YELLOW$G_WARN 容器$NC $MENU_SUMMARY"; fi
-    if [[ $OS_ID != debian ]]; then MENU_SUMMARY=" $YELLOW$G_WARN 兼容性待确认$NC $MENU_SUMMARY"; fi
-    (( IS_CONTAINER )) && MENU_HEADER+=(" $YELLOW$G_WARN 容器环境，内核和 Swap 操作受限$NC")
-    [[ $OS_ID == debian ]] || MENU_HEADER+=(" $YELLOW$G_WARN 这些脚本为 Debian 12 / 13 编写，当前系统可能不完全兼容$NC")
-    return 0
+    if (( ${mt:-0} > 0 && ma >= 0 && ma <= mt )); then mp="$(( (mt-ma)*100/mt ))%"; fi
+    if (( ${dt:-0} > 0 )); then dp="$(( du*100/dt ))%"; fi
+    MENU_SUMMARY=" ${DIM}内存$NC $mp     ${DIM}磁盘$NC $dp     ${DIM}负载$NC ${load:-?}"
+    if (( IS_CONTAINER )); then MENU_ALERT='容器内核和 Swap 受限'; fi
+    if [[ $OS_ID != debian ]]; then MENU_ALERT="${MENU_ALERT:+$MENU_ALERT  }兼容性待确认"; fi
+    if [[ -n $MENU_ALERT ]]; then MENU_ALERT=" $YELLOW$G_WARN $MENU_ALERT$NC"; fi
+
+    # 保存数值，缩放只改变排版，不重复探测服务。较高窗口才展开详情。
+    kernel=$(uname -r)
+    mem=未知; disk=未知
+    if [[ $mp != '?' ]]; then
+        human_kb $(( mt-ma )); hu=$HUMAN; human_kb "$mt"; ht=$HUMAN
+        bar "${mp%?}" 8; mem="$BAR $hu/$ht"
+    fi
+    if [[ $dp != '?' ]]; then
+        human_kb "$du"; hu=$HUMAN; human_kb "$dt"; ht=$HUMAN
+        bar "${dp%?}" 8; disk="$BAR $hu/$ht"
+    fi
+    MENU_HEADER=(" ${DIM}内存$NC  $mem    ${DIM}磁盘$NC  $disk"
+                 " ${DIM}内核$NC $kernel  $ARCH${VIRT:+  $VIRT}    ${DIM}运行$NC $ut"
+                 " $DIM$(script_source)$NC")
 }
 
 build_main_menu() {
     menu_reset
     main_header
-    menu_group "系统维护" "1-8"
-    menu_item 1  "系统清理"                "info|旧内核、日志、缓存、Docker" "先扫描每一项能释放多少空间，逐项勾选，确认后才删除；可以只预演"
-    menu_item 2  "Swap 管理"               "$(status_swap)" "添加、调整、删除 /swapfile，设置 swappiness"
-    menu_item 3  "XanMod 内核 + 网络优化"  "$(status_kernel)" "按 CPU 级别安装 XanMod 内核，开启 BBR 等网络参数，需要重启"
-    menu_item 4  "SSH 漏洞检查"            "info|CVE-2024-6387 regreSSHion" "只读取 OpenSSH 版本判断是否受影响，不做任何修改"
-    menu_item 5  "SSH 禁止密码登录"        "$(status_ssh_login)" "只允许密钥登录；应用前检查公钥，可以一键恢复"
-    menu_item 6  "修改主机名"              "info|当前 $(hostname 2>/dev/null)" "同步 /etc/hosts，防止 cloud-init 重启后改回"
-    menu_item 7  "CVE-2026-98432"          "info|9.8 分 $G_DOT 检测 / 修复 / 缓解" "TCP 握手 use-after-free：检测内核，升级修复，或先用 nftables 临时缓解"
-    menu_item 8  "CVE-2026-99288"          "info|NoisyTCP $G_DOT 检测 / 修复 / 缓解" "远程让主机宕机的 TCP 竞态：检测内核和网卡，升级修复，或先临时缓解"
-    menu_group "软件与界面" "9-13"
-    menu_item 9  "sing-box 节点"           "$(status_singbox)" "官方 apt 源安装，配置 AnyTLS / AnyReality 节点并生成链接"
-    menu_item 10 "q（DNS 查询工具）"       "$(status_q)" "添加官方 apt 源，安装或升级 q"
-    menu_item 11 "Go 语言"                 "$(status_go)" "安装官方最新版或指定版本到 /usr/local/go，带 sha256 校验"
-    menu_item 12 "Docker + Compose"        "$(status_docker)" "从 Docker 官方源（或国内镜像）安装、升级、卸载"
-    menu_item 13 "SSH 登录面板（motd）"    "$(status_motd)" "SSH 登录时显示的 logo 和系统信息面板"
-    menu_group "网络测试" "14-16   从第三方下载"
-    menu_item 14 "TcpQuality 网络质量"     "info|ibsgss/TcpQuality" "TCP 网络质量测试，可选只测 IPv4、国际线路、全部测试"
-    menu_item 15 "NodeQuality 综合测试"    "warn|会上传结果" "会将 IP 和测试结果上传至 nodequality.com，运行前再次确认"
-    menu_item 16 "流媒体解锁检测"          "info|1-stream/RegionRestrictionCheck" "Netflix、Disney+、ChatGPT 等平台的地区解锁检测"
-    menu_item 0  "退出工具箱" "info|q" "关闭菜单，保留终端会话"
+    menu_group '系统维护'
+    menu_item 1 '系统清理' '' '先扫描空间，再勾选清理项。可预演，确认后才删除。' '' '可先预演，确认后删'
+    menu_item 2 'Swap 管理' "$(status_swap)" '添加、调整或删除 /swapfile，也可设置 swappiness。' '' '调整容量和使用策略'
+    menu_item 3 'XanMod 内核与网络优化' "$(status_kernel)" '选择内核分支并配置 BBR 等网络参数，启用新内核需要重启。' 'XanMod 内核' '切换内核需重启'
+    menu_item 4 'OpenSSH 安全检查' 'info|只读' '检查 OpenSSH 版本是否受 CVE-2024-6387（regreSSHion）影响。' 'SSH 安全检查' 'CVE-2024-6387'
+    menu_item 5 'SSH 登录方式' "$(status_ssh_login)" '添加公钥、禁用密码或恢复登录方式。修改前请保留当前连接。' '' '保留连接，验证密钥'
+    menu_item 6 '修改主机名' '' '同步更新 /etc/hosts 和 cloud-init 设置，避免重启后还原。' '' '同步 hosts 配置'
+    menu_item 7 'TCP 握手安全检查' '' 'CVE-2026-98432  检查内核，可选择升级或临时缓解。' 'TCP 握手检查' 'CVE-2026-98432'
+    menu_item 8 'NoisyTCP 安全检查' '' 'CVE-2026-99288  检查内核和网卡，可选择升级或临时缓解。' 'NoisyTCP 检查' 'CVE-2026-99288'
+    menu_group '软件与工具'
+    menu_item 9 'sing-box 节点' "$(status_singbox)" '安装或管理服务，配置 AnyTLS、AnyReality 节点并生成导入链接。' '' '管理节点与服务'
+    menu_item 10 'DNS 查询工具 q' "$(status_q)" '添加官方软件源，安装或升级 DNS 查询工具 q。' '' '安装或升级 q'
+    menu_item 11 'Go 语言环境' "$(status_go)" '安装最新或指定版本到 /usr/local/go，校验 SHA-256。' '' '安装最新或指定版本'
+    menu_item 12 'Docker + Compose' "$(status_docker)" '安装、升级或卸载 Docker 和 Compose，卸载时默认保留数据。' '' '卸载默认保留数据'
+    menu_item 13 'SSH 登录面板' "$(status_motd)" '预览或设置登录时显示的标志与系统信息，也可恢复默认内容。' '' '预览、安装或还原'
+    menu_group '网络测试' '第三方脚本'
+    menu_item 14 'TCP 线路测试' '' '从 ibsgss/TcpQuality 下载脚本，可选择 IPv4、国际线路或全部测试。' '' '下载 TcpQuality'
+    menu_item 15 '节点综合测试' 'warn|上传 IP 和结果' 'NodeQuality 将信息发送至 nodequality.com，确认时默认取消。' '' '默认取消'
+    menu_item 16 '流媒体解锁检测' 'warn|可能安装依赖' '从 1-stream/RegionRestrictionCheck 下载脚本，缺少依赖时会安装。' '流媒体解锁' '检测流媒体地区限制'
 }
 
 # -----------------------------------------------------------------------------
@@ -455,9 +430,8 @@ build_main_menu() {
 # -----------------------------------------------------------------------------
 do_clear() {
     menu_reset
-    MENU_HEADER=(" ${DIM}先扫描并列出每一项能释放多少空间，逐项勾选，最后确认才删除。${NC}")
-    menu_item 1 "开始清理" "info|扫描后逐项勾选"
-    menu_item 2 "预演"     "info|同样选择，只显示将执行的命令，不做修改"
+    menu_item 1 '扫描与清理' 'info|逐项勾选' '查看可释放空间，勾选后再确认删除。' '' '确认后才会删除'
+    menu_item 2 '预演清理' 'info|不删除' '按同样的步骤选择项目，只显示计划执行的命令。' '' '只显示清理命令'
     menu_blank
     menu_item 0 "返回"
     menu_run "系统清理" 0
@@ -470,7 +444,7 @@ do_clear() {
 }
 
 do_xanmod() {
-    page "XanMod 内核 + 网络优化"
+    page "XanMod 内核与网络优化"
     if [[ $ARCH != x86_64 ]]; then
         warn "XanMod 只提供 x86_64 内核，当前架构是 $ARCH。"
         pause; return
@@ -479,7 +453,7 @@ do_xanmod() {
         warn "当前在容器里，安装的内核不会被使用（容器共用宿主机内核）。"
         pause; return
     fi
-    info " 该脚本会："
+    info " 安装前请核对变更范围"
     info "   $G_DOT 添加 XanMod 软件源。菜单安装不会执行全系统升级。"
     info "   $G_DOT 按 CPU 级别安装 XanMod 内核（会让你选择 LTS / MAIN / RT）"
     info "   $G_DOT 检查交换空间，保护已有 /swapfile"
@@ -493,7 +467,7 @@ do_xanmod() {
 
 do_ssh_check() {
     local rc
-    page "SSH 漏洞检查（CVE-2024-6387）"
+    page "OpenSSH 安全检查（CVE-2024-6387）"
     run_script "$SSH_CHECK"
     rc=$?
     printf '\n'
@@ -519,7 +493,7 @@ do_apt_install() {
     badge "$3" 40
     info " 当前：$BADGE"
     printf '\n'
-    info " 会添加 $name 官方 apt 软件源和签名密钥，然后用 apt 安装；已安装时会升级到最新版。"
+    info " 添加 $name 官方软件源和签名密钥。已安装时会升级到最新版。"
     printf '\n'
     ask_yn "确定继续吗？" y || return 0
     run_script "$script"
@@ -528,7 +502,7 @@ do_apt_install() {
 
 do_go() {
     local ver
-    page "安装 Go 语言"
+    page "安装 Go 语言环境"
     badge "$(status_go)" 40
     info " 当前：$BADGE"
     info " 安装到 /usr/local/go，PATH 写入 /etc/profile.d/go.sh。"
@@ -566,12 +540,12 @@ motd_install_file() {
 motd_install_logo() {
     local logos=(20-DSH 20-DSH-32 20-DSH-mono 20-DSH-mono-32) f src
     menu_reset
-    MENU_HEADER=(" ${DIM}彩色版需要终端支持 256 色。只保留一个 logo，换新的时旧的会被删除。${NC}")
-    menu_item 1 "20-DSH"         "info|彩色 40×20"
-    menu_item 2 "20-DSH-32"      "info|彩色 32×16（窄屏）"
-    menu_item 3 "20-DSH-mono"    "info|黑白 40×20（任何终端都能显示）"
-    menu_item 4 "20-DSH-mono-32" "info|黑白 32×16"
-    menu_item 5 "不要 logo"      "info|删除已安装的"
+    MENU_HEADER=(" 新标志会替换旧标志。彩色版需终端支持 256 色。")
+    menu_item 1 '彩色标志' 'info|40 x 20' '预览 20-DSH，确认后替换旧标志。' '' '预览后确认替换'
+    menu_item 2 '彩色小标志' 'info|32 x 16' '预览 20-DSH-32，适合窄屏。确认后替换旧标志。' '' '窄屏，预览后替换'
+    menu_item 3 '单色标志' 'info|40 x 20' '预览 20-DSH-mono，确认后替换旧标志。' '' '预览后确认替换'
+    menu_item 4 '单色小标志' 'info|32 x 16' '预览 20-DSH-mono-32，确认后替换旧标志。' '' '窄屏，预览后替换'
+    menu_item 5 '移除登录标志' 'danger|默认取消' '确认后删除本工具支持的标志文件，保留系统信息面板。' '' '仅删除登录标志'
     menu_blank
     menu_item 0 "返回"
     menu_run "登录面板 $G_ARROW logo" 0
@@ -579,7 +553,8 @@ motd_install_logo() {
         [1-4]) f=${logos[MENU_CHOICE - 1]} ;;
         5)
             page "登录面板 $G_ARROW logo"
-            remove_logos && ok "已删除 logo"
+            ask_yn '删除已安装的登录标志吗？系统信息面板会保留。' n || return 0
+            remove_logos && ok "已删除登录标志"
             pause; return ;;
         *) return ;;
     esac
@@ -666,13 +641,12 @@ do_motd() {
     while true; do
         menu_reset
         badge "$(status_motd)" $(( UI_W - 8 ))
-        MENU_HEADER=(" ${DIM}当前${NC}  $BADGE"
-                     " ${DIM}SSH 登录时显示的 logo 和系统信息面板，文件放在 $MOTD_DIR${NC}")
-        menu_item 1 "安装 / 更换 logo"     "info|4 种可选，彩色或黑白"
-        menu_item 2 "安装系统信息面板"     "info|负载、内存、磁盘、连接、流量、最近登录"
-        menu_item 3 "隐藏 Debian 默认内容" "info|内核版本行和 /etc/motd 免责声明"
-        menu_item 4 "预览登录面板"
-        menu_item 5 "卸载，恢复默认"
+        MENU_HEADER=(" ${DIM}当前$NC  $BADGE" " ${DIM}目录$NC  $MOTD_DIR")
+        menu_item 1 '更换登录标志' 'info|4 种样式' '选择彩色或单色标志，可预览后再安装。' '' '可先预览'
+        menu_item 2 '安装系统信息面板' '' '显示负载、内存、磁盘、连接、流量和最近登录。' '安装信息面板' '显示资源和登录信息'
+        menu_item 3 '隐藏默认登录信息' 'warn|修改登录提示' '隐藏内核版本行，备份并清空 /etc/motd 内的默认内容。' '隐藏默认信息' '备份并清空 motd'
+        menu_item 4 '预览登录面板' '' '运行当前登录脚本，查看实际显示内容。' '' '运行现有登录脚本'
+        menu_item 5 '卸载并恢复默认' 'warn|移除面板' '确认后移除标志和面板，恢复 Debian 默认登录信息。' '' '恢复默认登录信息'
         menu_blank
         menu_item 0 "返回主菜单"
         menu_run "SSH 登录面板" 0 "$last"
@@ -740,7 +714,7 @@ has_arg() {
 # PRESET 里（以编号为键）；这里补上「自定义参数」和「返回」，选中的参数放进 ARGS。返回时返回 1
 preset_menu() {
     menu_blank
-    menu_item c "自定义参数" "info|自己输入，原样传给脚本"
+    menu_item c '自定义参数' '' '用空格分隔参数，将直接传给第三方脚本。' '' '空格分隔参数'
     menu_item 0 "返回"
     menu_run "$1" 0
     case $MENU_CHOICE in
@@ -754,14 +728,14 @@ preset_menu() {
 do_tcpquality() {
     local path rc crumb="TcpQuality 网络质量"
     menu_reset
-    MENU_HEADER=(" ${DIM}第三方脚本 github.com/ibsgss/TcpQuality，从上游下载，原样运行。$NC"
-                 " ${DIM}默认在临时 Debian 根文件系统里测试，不往本机装软件，结束后自动删除。$NC")
+    MENU_HEADER=(" 第三方脚本  ibsgss/TcpQuality"
+                 " 默认使用临时 Debian 系统，结束后由上游脚本清理。")
     declare -A PRESET=([1]='' [2]='-v4' [3]='--intl' [4]='--all' [5]='--no-rootfs')
-    menu_item 1 "默认测试"     "info|不加参数"
-    menu_item 2 "只测 IPv4"    "info|-v4"
-    menu_item 3 "国际线路"     "info|--intl"
-    menu_item 4 "全部测试"     "info|--all，耗时最长"
-    menu_item 5 "在本机运行"   "warn|--no-rootfs" "不用临时系统，直接在本机测试，可能往本机装依赖"
+    menu_item 1 '默认测试' '' '按 TcpQuality 默认设置测试线路。' '' '使用临时系统'
+    menu_item 2 '只测 IPv4' '' '仅检查 IPv4 线路，参数 -v4。' '' '参数 -v4'
+    menu_item 3 '国际线路' '' '测试国际线路，参数 --intl。' '' '参数 --intl'
+    menu_item 4 '全部测试' 'info|耗时较长' '运行所有测试，参数 --all。' '' '参数 --all'
+    menu_item 5 '在本机运行' 'warn|可能安装依赖' '跳过临时系统，直接在本机测试，参数 --no-rootfs。' '' '直接在本机测试'
     preset_menu "$crumb" "常用参数：-v4、--intl、--all、--no-rootfs、--help（查看全部）" || return 0
     path=$(fetch_remote runTcpQuality.sh "$TCPQUALITY_URL") || { pause; return; }
     run_remote "$path" "${ARGS[@]}"
@@ -777,14 +751,14 @@ do_tcpquality() {
 do_nodequality() {
     local path rc crumb="NodeQuality 综合测试"
     menu_reset
-    MENU_HEADER=(" $YELLOW$G_WARN 测试结果会上传到 nodequality.com 生成分享链接，包括本机 IP 和 IP 质量检测结果。$NC"
-                 " ${DIM}开始后会问要做哪些测试（硬件、IP 质量、网络、回程路由，直接回车 = 都做）。$NC"
-                 " ${DIM}临时测试系统放在 /root/.nodequality<时间>，chroot 进去测试，结束后删除。$NC")
+    MENU_HEADER=(" $YELLOW$G_WARN 上传 IP 和结果至 nodequality.com，默认取消。$NC"
+                 " 确认后可选硬件、IP、网络和回程路由测试，默认全选。"
+                 " 临时系统位于 /root/.nodequality<时间>，由第三方脚本清理。")
     declare -A PRESET=([1]='' [2]='-4' [3]='-6' [4]='-E')
-    menu_item 1 "开始测试"     "info|IPv4 和 IPv6 都测"
-    menu_item 2 "只测 IPv4"    "info|-4"
-    menu_item 3 "只测 IPv6"    "info|-6"
-    menu_item 4 "英文输出"     "info|-E"
+    menu_item 1 '综合测试' 'info|双栈' '同时检测 IPv4 和 IPv6，确认上传后才开始。' '' '同时测 IPv4 和 IPv6'
+    menu_item 2 '只测 IPv4' '' '仅测试 IPv4，参数 -4。' '' '参数 -4'
+    menu_item 3 '只测 IPv6' '' '仅测试 IPv6，参数 -6。' '' '参数 -6'
+    menu_item 4 '英文输出' '' '以英文显示结果，参数 -E。' '' '参数 -E'
     preset_menu "$crumb" "可选参数：-4、-6、-E（英文输出）。工作目录固定为 /root，不要传 -d。" || return 0
     if has_arg -d "${ARGS[@]}" || has_arg -D "${ARGS[@]}"; then
         warn "工作目录固定为 /root，不能再传 -d，请去掉后重试。"
@@ -796,7 +770,7 @@ do_nodequality() {
     run_remote "$path" -d /root "${ARGS[@]}"
     rc=$?
     # NodeQuality 的清理函数最后写死了 exit 1，成功也返回 1，不能按退出码判断
-    info " NodeQuality 已结束（它无论成功与否都返回退出码 $rc）。结果链接在上面的输出里。"
+    info " NodeQuality 已结束，退出码 $rc。请查看上方输出确认是否生成结果链接。"
     if compgen -G '/root/.nodequality*' >/dev/null; then
         warn "/root 下留有 .nodequality* 目录，说明清理没有完成。请先重启，再删除这个目录（不要在挂载未卸载时删除）。"
     fi
@@ -806,14 +780,14 @@ do_nodequality() {
 do_regioncheck() {
     local path rc crumb="流媒体解锁检测"
     menu_reset
-    MENU_HEADER=(" ${DIM}第三方脚本 github.com/1-stream/RegionRestrictionCheck，从上游下载，原样运行。$NC"
-                 " ${DIM}检测 Netflix、Disney+、YouTube Premium、ChatGPT 等平台能否使用，结果不上传。$NC"
-                 " ${DIM}开始后会让你选检测地区，直接回车 = 全部。没有 python3、jq 时它会自动安装。$NC")
+    MENU_HEADER=(" $YELLOW$G_WARN 可能自动安装 python3 和 jq。$NC"
+                 " 第三方脚本  1-stream/RegionRestrictionCheck"
+                 " 检查 Netflix、Disney+、YouTube Premium、ChatGPT 等服务。")
     declare -A PRESET=([1]='' [2]='-M 4' [3]='-M 6' [4]='-E')
-    menu_item 1 "开始检测"     "info|IPv4 和 IPv6 都测"
-    menu_item 2 "只测 IPv4"    "info|-M 4"
-    menu_item 3 "只测 IPv6"    "info|-M 6"
-    menu_item 4 "英文输出"     "info|-E"
+    menu_item 1 '选择检测地区' 'info|双栈' '同时检查 IPv4 和 IPv6，地区选择默认全部。' '' '默认检测全部地区'
+    menu_item 2 '只测 IPv4' '' '只通过 IPv4 检查服务，参数 -M 4。' '' '参数 -M 4'
+    menu_item 3 '只测 IPv6' '' '只通过 IPv6 检查服务，参数 -M 6。' '' '参数 -M 6'
+    menu_item 4 '英文输出' '' '以英文显示结果，参数 -E。' '' '参数 -E'
     preset_menu "$crumb" "常用参数：-M 4、-M 6、-E（英文）、-I <网卡>、-P <代理地址>" || return 0
     path=$(fetch_remote RegionRestrictionCheck.sh "$REGIONCHECK_URL") || { pause; return; }
     run_remote "$path" "${ARGS[@]}"
@@ -847,8 +821,9 @@ usage() {
 
   --preview            只读预览，无需 root。回车仅查看说明，输出重定向时打印列表。
 
-方向键或 j / k 选择，Tab 切分组，输入编号再按 Enter 打开。
-主菜单按 r 刷新，q 退出。子菜单按 Esc 返回。普通模式输入 ?编号 查看说明。
+方向键或 j / k 选择，Tab 换组，输入编号再按 Enter 打开。
+按 ? 查看完整说明，普通模式输入 ?编号。主菜单按 r 刷新，0 加回车或 q 退出。
+子菜单按 Esc 返回。只读预览下按 Enter 只查看说明。
 
 环境变量:
   LT_REPO_RAW=<地址>   在线下载子脚本的地址（自己的 fork 或镜像）
@@ -880,8 +855,7 @@ main() {
     while true; do
         build_main_menu
         if (( preview )); then
-            MENU_SOURCE="只读预览  $G_DOT  $MENU_SOURCE"
-            MENU_HINT='只读预览  q 退出  Enter 查看说明  Tab 换组  r 刷新'
+            MENU_PREVIEW=1
             if (( ! HAVE_TTY )); then menu_plain '' 0; return; fi
         fi
         menu_run '' 0 "$last"
@@ -895,9 +869,7 @@ main() {
         if (( preview )); then
             if menu_find "$last"; then
                 page '只读预览'
-                info " $CYAN$last$NC  $BOLD${M_TITLE[FOUND]}$NC"
-                info " ${M_STATUS[FOUND]#*|}"
-                info " ${M_HELP[FOUND]}"
+                menu_details "$FOUND"
                 pause
             fi
             continue
@@ -916,7 +888,7 @@ run_feature() {
         2)  run_own_menu "Swap 管理" "$SWAP_SH" ;;
         3)  do_xanmod ;;
         4)  do_ssh_check ;;
-        5)  run_own_menu "SSH 禁止密码登录" "$SSH_KEYONLY" ;;
+        5)  run_own_menu "SSH 登录方式" "$SSH_KEYONLY" ;;
         6)  page "修改主机名"; run_script "$HOSTNAME_SH"; pause ;;
         7)  run_own_menu "内核漏洞 CVE-2026-98432" "$CVE_98432_SH" ;;
         8)  run_own_menu "内核漏洞 CVE-2026-99288" "$CVE_99288_SH" ;;

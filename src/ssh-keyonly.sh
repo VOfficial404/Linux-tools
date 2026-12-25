@@ -355,10 +355,10 @@ add_key() {
 interactive_apply() {
     local mode crumb="SSH 禁止密码登录 $G_ARROW 禁止密码"
     menu_reset
-    MENU_HEADER=(" 禁止密码登录后，root 用什么方式登录？")
-    menu_item 1 "只允许密钥"   "on|prohibit-password，推荐"
-    menu_item 2 "完全禁止 root" "warn|no，需要另有一个能 sudo 的普通用户"
-    menu_item 3 "不修改"       "info|保持 root 现在的设置"
+    MENU_HEADER=(" 禁用密码登录后，请保留当前连接并验证新登录方式。")
+    menu_item 1 "root 仅限密钥" "on|推荐" "root 将无法用密码登录，请先验证密钥可用。设置为 prohibit-password。" "root 仅限密钥" "先验证 root 密钥"
+    menu_item 2 "禁止 root 登录" "warn|需 sudo 用户" "root 将无法通过 SSH 登录。请先确保另有能用 sudo 的普通用户。设置为 no。" "禁止 root 登录" "须另有 sudo 用户"
+    menu_item 3 "保留 root 设置" "info|全局禁密码" "保持原有的 PermitRootLogin 设置，仍会全局禁用密码登录。" "保留 root 设置" "仍会禁用密码登录"
     menu_blank
     menu_item 0 "返回"
     menu_run "$crumb" 0 1
@@ -383,25 +383,25 @@ menu() {
         status_rows
         MENU_HEADER=("${STATUS_ROWS[@]}")
         if [[ -f $CONF ]]; then
-            menu_item 1 "重新应用"   "info|再检查一遍公钥并写入配置"
+            menu_item 1 "重新应用" "info|先查公钥" "密码登录将被禁用。重新检查公钥并写入配置，请保留当前连接。" "重新应用" "保留连接，先查公钥"
         else
-            menu_item 1 "禁止密码登录" "info|只允许密钥，应用前检查公钥"
+            menu_item 1 "禁止密码登录" "info|仅限密钥" "仅允许密钥登录，应用前会检查公钥。请保留当前连接并另开窗口验证。" "禁止密码登录" "保留连接，验证密钥"
         fi
-        menu_item 2 "添加公钥"     "info|写入 ~/.ssh/authorized_keys"
+        menu_item 2 "添加公钥" "info|追加写入" "将公钥写入目标用户的 ~/.ssh/authorized_keys。" "添加公钥" "写入用户公钥文件"
         if [[ -f $CONF ]]; then
-            menu_item 3 "恢复原来的登录方式" "info|删除本脚本的配置"
+            menu_item 3 "恢复登录方式" "info|移除配置" "可能重新允许密码登录。删除本脚本的配置，恢复原来的登录方式。" "恢复登录方式" "可能恢复密码登录"
         else
-            menu_item 3 "恢复原来的登录方式" "off|没有应用过"
+            menu_item 3 "恢复登录方式" "off|未应用" "未找到本脚本的配置，无需恢复。" "恢复登录方式" "无配置可移除"
         fi
         menu_blank
         menu_item 0 "$BACK_LABEL"
-        menu_run "SSH 禁止密码登录" 0 "$last"
+        menu_run "SSH 登录方式" 0 "$last"
         last=$MENU_CHOICE
         case $MENU_CHOICE in
             1) interactive_apply; [[ $? == 2 ]] && continue ;;
             2) add_key ;;
             3)
-                page "SSH 禁止密码登录 $G_ARROW 恢复"
+                page "SSH 登录方式 $G_ARROW 恢复"
                 ask_yn "删除本脚本的配置，恢复原来的登录方式吗？" n && { printf '\n'; restore_login; } ;;
             *) clear_screen; return 0 ;;
         esac

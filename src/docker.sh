@@ -338,10 +338,10 @@ status_header() {
 interactive_install() {
     local crumb="Docker $G_ARROW 安装 / 升级"
     menu_reset
-    MENU_HEADER=(" 从哪个软件源安装？已安装时会升级到最新版。")
-    menu_item 1 "Docker 官方源" "info|download.docker.com"
-    menu_item 2 "阿里云镜像"    "info|国内服务器推荐"
-    menu_item 3 "清华大学镜像"  "info|mirrors.tuna.tsinghua.edu.cn"
+    MENU_HEADER=(" 已安装时会升级到最新版。请选择软件源。")
+    menu_item 1 "Docker 官方源" "info|直接下载" "从 download.docker.com 安装 Docker 和 Compose。" "Docker 官方源" "download.docker.com"
+    menu_item 2 "阿里云镜像" "info|国内推荐" "从 mirrors.aliyun.com 安装，推荐国内服务器使用。" "阿里云镜像" "mirrors.aliyun.com"
+    menu_item 3 "清华大学镜像" "info|国内镜像" "从 mirrors.tuna.tsinghua.edu.cn 安装 Docker 和 Compose。" "清华大学镜像" "使用清华镜像源"
     menu_blank
     menu_item 0 "返回"
     menu_run "$crumb" 0 1
@@ -361,11 +361,11 @@ menu() {
         menu_reset
         status_header
         if docker_installed; then
-            menu_item 1 "升级 Docker" "info|安装最新版 Docker + Compose"
-            menu_item 2 "卸载"        "warn|可选是否删除镜像和数据"
+            menu_item 1 "升级 Docker" "info|最新版" "选择软件源，将 Docker 和 Compose 插件升级到最新版。" "升级 Docker" "同时升级 Compose"
+            menu_item 2 "卸载 Docker" "warn|容器会停止" "容器会停止。可选永久删除镜像、容器和数据卷，默认保留。" "卸载 Docker" "容器停机，数据可删"
         else
-            menu_item 1 "安装 Docker" "info|Docker + Compose 插件，可选国内镜像"
-            menu_item 2 "检查卸载残留" "info|逐项确认，默认保留"
+            menu_item 1 "安装 Docker" "info|含 Compose" "安装 Docker 和 Compose 插件，可选国内镜像源。" "安装 Docker" "可选国内镜像源"
+            menu_item 2 "检查卸载残留" "info|默认保留" "逐项确认是否删除残留数据、配置和软件源，默认保留。" "检查卸载残留" "逐项确认，默认保留"
         fi
         menu_blank
         menu_item 0 "$BACK_LABEL"
